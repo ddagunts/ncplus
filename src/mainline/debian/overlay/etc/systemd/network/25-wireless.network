@@ -1,4 +1,4 @@
-# USB Wi-Fi (carl9170 dongles, e.g. wlx<mac>), associated by netcast-wifi@.service: DHCP.
+# USB Wi-Fi (carl9170 or rtw88 dongles, wlx<mac>), associated by netcast-wifi@.service: DHCP.
 # A higher route metric than the wired 20-wired.network, so Ethernet wins when both are up.
 [Match]
 Type=wlan
