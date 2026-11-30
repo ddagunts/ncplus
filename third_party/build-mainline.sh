@@ -9,7 +9,7 @@
 #          src/mainline/kernel/ (new drivers, copied over the tree), src/mainline/patches/
 #          build/kinitramfs/bin/busybox (static ARM busybox; copied from build/build-image.sh's build if missing)
 #          third_party/mainline/firmware/ (downloaded: built into the Image, EXTRA_FIRMWARE)
-# Outputs: third_party/mainline/out/{Image, mt5398-lg-netcast.dtb, config, modules/}
+# Outputs: third_party/mainline/out/{Image, mt5398-lg-netcast.dtb, config, modules/, firmware/}
 set -euo pipefail
 
 KV=6.12.119
@@ -49,6 +49,13 @@ fwget() {	# fwget <file> <sha256> <url>
 mkdir -p "$FW"
 fwget carl9170-1.fw e1695dbfbc6aa7bb3182615bd47905e2df808317e4050878e50bb24285b37068 \
 	"https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/carl9170-1.fw?h=$LINUX_FW_TAG"
+# Firmware for drivers built as modules: not in the Image but in Debian's /usr/lib/firmware
+# (staged in out/firmware for build-debian.sh). rtw88 RTL8822B(U): Realtek's binary licence.
+mkdir -p "$FW/rtw88"
+fwget rtw88/rtw8822b_fw.bin a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418 \
+	"https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw88/rtw8822b_fw.bin?h=$LINUX_FW_TAG"
+fwget LICENCE.rtlwifi_firmware.txt a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e \
+	"https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENCE.rtlwifi_firmware.txt?h=$LINUX_FW_TAG"
 fwget "$REGDB.tar.xz" b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d \
 	"https://cdn.kernel.org/pub/software/network/wireless-regdb/$REGDB.tar.xz"
 if [ ! -f "$FW/regulatory.db.p7s" ] || [ "$FW/$REGDB.tar.xz" -nt "$FW/regulatory.db.p7s" ]; then
@@ -123,6 +130,10 @@ cp "$KB/.config" "$OUT/config"
 rm -rf "$OUT/modules"
 "${MK[@]}" INSTALL_MOD_PATH="$OUT/modules" INSTALL_MOD_STRIP=1 DEPMOD=/sbin/depmod modules_install >/dev/null
 rm -f "$OUT"/modules/lib/modules/*/build
+# their firmware: out/firmware/ -> the image's /usr/lib/firmware (build-debian.sh)
+rm -rf "$OUT/firmware" && mkdir -p "$OUT/firmware/rtw88"
+cp "$FW/rtw88/rtw8822b_fw.bin" "$OUT/firmware/rtw88/"
+cp "$FW/LICENCE.rtlwifi_firmware.txt" "$OUT/firmware/"
 
 "$KB/scripts/dtc/dtc" -I dts -O dtb -W no-unit_address_vs_reg \
 	-o "$OUT/mt5398-lg-netcast.dtb" "$MS/mt5398-lg-netcast.dts"

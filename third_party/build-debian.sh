@@ -75,7 +75,8 @@ PKGS=(
 	# Bluetooth keyboards: the kernel's modules (bluetooth, btusb, hidp, uhid) go to
 	# /usr/lib/modules from build-mainline.sh's out/modules; blueman = pairing from the panel
 	bluez blueman
-	# USB Wi-Fi (carl9170; firmware is in the kernel): netcast-wifi@.service, iw for debugging
+	# USB Wi-Fi (carl9170: firmware in the kernel; rtw88 RTL8822BU: modules + firmware from
+	# build-mainline.sh's out/firmware): netcast-wifi@.service, iw for debugging
 	wpasupplicant iw
 	# SGX544: LG's DDK 1.9 userspace is soft-float (armel), so the armel C runtime sits
 	# beside armhf (multiarch; /lib/ld-linux.so.3). netcast-pvr.service.
@@ -96,6 +97,9 @@ GSTDIR=/usr/lib/arm-linux-gnueabihf/gstreamer-1.0
 # loadable kernel modules, from third_party/build-mainline.sh (it runs modules_install)
 MODS=$OUT/modules/lib/modules
 [ -f "$MODS"/*/modules.dep ] || { echo "missing $MODS/<version>/modules.dep: run third_party/build-mainline.sh first" >&2; exit 1; }
+# firmware for those modules (rtw88), also from build-mainline.sh
+FWDIR=$OUT/firmware
+[ -f "$FWDIR/rtw88/rtw8822b_fw.bin" ] || { echo "missing $FWDIR/rtw88/rtw8822b_fw.bin: run third_party/build-mainline.sh first" >&2; exit 1; }
 
 # what the overlay creates (sync-in keeps the host uid: chown it to root afterwards)
 OVL_PATHS=$(cd "$OVL" && find . -mindepth 1 | sed 's/^/"/; s/$/"/' | tr '\n' ' ')
@@ -114,6 +118,9 @@ mmdebstrap --mode=unshare --variant=minbase --architectures=armhf,armel \
 	--customize-hook='mkdir -p "$1/usr/lib/modules"' \
 	--customize-hook="sync-in '$MODS' /usr/lib/modules" \
 	--customize-hook='chown -R root:root "$1/usr/lib/modules" && chmod -R go-w "$1/usr/lib/modules"' \
+	--customize-hook='mkdir -p "$1/usr/lib/firmware"' \
+	--customize-hook="sync-in '$FWDIR' /usr/lib/firmware" \
+	--customize-hook='chown -R root:root "$1/usr/lib/firmware" && chmod -R go-w "$1/usr/lib/firmware"' \
 	--customize-hook="upload '$GSTSINK' /usr/lib/arm-linux-gnueabihf/gstreamer-1.0/libgstnetcastsink.so" \
 	--customize-hook='chmod 644 "$1/usr/lib/arm-linux-gnueabihf/gstreamer-1.0/libgstnetcastsink.so"' \
 	--customize-hook='v=$(chroot "$1" dpkg-query -W -f "\${Version}" gstreamer1.0-plugins-bad); case "$v" in 1.26.2-*) ;; *) echo "gstreamer1.0-plugins-bad is $v, build-v4l2codecs.sh is for 1.26.2" >&2; exit 1;; esac' \
