@@ -1,0 +1,42 @@
+#!/bin/sh
+# The SSH host keys live on the stick, in ssh_host_keys/ at its root next to the netcast
+# folder, so they outlive an update (which replaces netcast/, debian.img included) and clients
+# keep trusting the TV. Run before sshd starts (ssh.service.d/hostkeys.conf), in place of
+# ssh-keygen -A: keys found on the stick go to /etc/ssh, the types missing from both are made,
+# and the ones the stick lacks are saved to it (at the first boot, or after it was cleared).
+# The private keys are no more exposed on the FAT stick than inside debian.img beside them.
+d=/mnt/stick/ssh_host_keys
+e=/etc/ssh
+
+for k in "$d"/ssh_host_*_key; do
+	[ -f "$k" ] || continue
+	n=${k##*/}
+	# FAT has no modes: copy with 600 first, then check it and derive the public half
+	if install -m 600 "$k" "$e/$n.new" &&
+	   ssh-keygen -y -f "$e/$n.new" > "$e/$n.pub.new" 2>/dev/null; then
+		chmod 644 "$e/$n.pub.new"
+		mv "$e/$n.new" "$e/$n" && mv "$e/$n.pub.new" "$e/$n.pub"
+	else
+		echo "netcast-hostkeys: $k is not a usable private key, ignored" >&2
+		rm -f "$e/$n.new" "$e/$n.pub.new"
+	fi
+done
+
+ssh-keygen -A || exit 1
+
+# Save what the stick has none of. A key it has but that was unusable is left alone.
+mkdir -p "$d" 2>/dev/null || { echo "netcast-hostkeys: can't create $d, keys not saved" >&2; exit 0; }
+saved=
+for k in "$e"/ssh_host_*_key; do
+	[ -f "$k" ] || continue
+	n=${k##*/}
+	[ -e "$d/$n" ] && continue
+	if cp "$k" "$d/$n.tmp" && cp "$k.pub" "$d/$n.pub" && mv "$d/$n.tmp" "$d/$n"; then
+		saved="$saved $n"
+	else
+		echo "netcast-hostkeys: can't save $n to $d" >&2
+		rm -f "$d/$n.tmp"
+	fi
+done
+[ -z "$saved" ] || { sync; echo "netcast-hostkeys: saved to $d:$saved"; }
+exit 0

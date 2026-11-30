@@ -99,11 +99,15 @@ You need:
 
 ### Updating
 
-Delete the `netcast` folder and extract the new zip. Your `authorized_keys`, `wifi.conf` and
-`rc.local` are outside that folder, so they stay as they are. The new `debian.img` replaces the old one,
-including the packages you installed and the files you saved in it. Up to 1.1, `authorized_keys` and
-`wifi.conf` lived in `netcast/mainline/`. Debian still reads them there when the root of the stick has none,
-but they go when you delete the folder, so move them to the root first.
+Delete the `netcast` folder and extract the new zip. Your `authorized_keys`, `wifi.conf`, `rc.local` and
+the TV's SSH host keys (`ssh_host_keys`) are outside that folder, so they stay as they are. The new
+`debian.img` replaces the old one, including the packages you installed and the files you saved in it. Up to
+1.1, `authorized_keys` and `wifi.conf` lived in `netcast/mainline/`. Debian still reads them there when the root
+of the stick has none, but they go when you delete the folder, so move them to the root first.
+
+Up to 1.2, the host keys were inside `debian.img`, so every update gave the TV new ones and SSH warned
+that the host key had changed. To keep the ones you have, copy them to the stick before you update:
+`mkdir -p /mnt/stick/ssh_host_keys && cp /etc/ssh/ssh_host_*key* /mnt/stick/ssh_host_keys/` (as root).
 
 ### SSH
 
@@ -120,7 +124,9 @@ You log in as **`root`**, with a key:
    ```
 
 Debian copies the file to root's keys at every boot. To add or remove keys, edit it and reboot. If it holds
-only comments, the keys already in Debian are kept. The TV makes its own host keys at the first boot.
+only comments, the keys already in Debian are kept. The TV makes its own host keys at the first boot and
+saves them in `ssh_host_keys` at the root of the stick, so they stay the same after an update. They are private
+keys: anyone who can read the stick can pose as the TV. Delete the folder to get new ones at the next boot.
 
 `root` has no password login. The desktop user `tv` has no password and no keys, so it can't log in over SSH.
 To allow it, set a password with `sudo passwd tv`, or add your key to `/home/tv/.ssh/authorized_keys`. `tv` can
