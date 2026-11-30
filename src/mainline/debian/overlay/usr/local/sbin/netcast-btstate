@@ -1,0 +1,47 @@
+#!/bin/sh
+# netcast-btstate restore|save: Bluetooth pairings outlive an update. BlueZ's state
+# (/var/lib/bluetooth: link keys, trust, adapter settings) is kept in bluetooth.tar at the root
+# of the stick, next to the netcast folder; a tar because FAT can't hold BlueZ's names (MAC
+# addresses, with colons). The keys are no more exposed there than inside debian.img.
+#   restore  before bluetoothd (netcast-btstate.service): adds what the image lacks and keeps
+#            what it has, so a fresh image gets the pairings and a running one loses nothing
+#   save     when bluetoothd has stopped (shutdown) and every few minutes
+#            (netcast-btstate-save.timer); the stick is written only when something changed
+a=/mnt/stick/bluetooth.tar
+d=/var/lib/bluetooth
+ok=/run/netcast-btstate.restored
+
+case "$1" in
+restore)
+	install -d -m 700 "$d"
+	if [ -f "$a" ]; then
+		tar -x -f "$a" -C "$d" --skip-old-files --no-same-owner ||
+			{ echo "netcast-btstate: can't read $a; pairings not restored, nor saved over it" >&2; exit 0; }
+		echo "netcast-btstate: pairings restored from $a"
+	fi
+	touch "$ok"
+	;;
+save)
+	# never write over the stick's copy before it was read in
+	[ -e "$ok" ] || exit 0
+	[ -n "$(ls -A "$d" 2>/dev/null)" ] || exit 0
+	t=/run/netcast-btstate.tar
+	# same contents = same bytes; the cache (names, service records) changes often and is not needed
+	tar -c -f "$t" -C "$d" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+		--exclude='./*/cache' . || { rm -f "$t"; exit 1; }
+	if cmp -s "$t" "$a"; then rm -f "$t"; exit 0; fi
+	if cp "$t" "$a.tmp" && mv "$a.tmp" "$a"; then
+		sync
+		echo "netcast-btstate: pairings saved to $a"
+	else
+		echo "netcast-btstate: can't write $a" >&2
+		rm -f "$a.tmp"
+	fi
+	rm -f "$t"
+	;;
+*)
+	echo "usage: netcast-btstate restore|save" >&2
+	exit 2
+	;;
+esac
+exit 0

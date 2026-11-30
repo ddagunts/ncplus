@@ -1,0 +1,10 @@
+# Every few minutes: Bluetooth pairings to the stick (written only when they changed).
+[Unit]
+Description=NetCast: save Bluetooth pairings to the stick every few minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=3min
+
+[Install]
+WantedBy=timers.target

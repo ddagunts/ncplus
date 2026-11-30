@@ -99,15 +99,20 @@ You need:
 
 ### Updating
 
-Delete the `netcast` folder and extract the new zip. Your `authorized_keys`, `wifi.conf`, `rc.local` and
-the TV's SSH host keys (`ssh_host_keys`) are outside that folder, so they stay as they are. The new
+Delete the `netcast` folder and extract the new zip. Your `authorized_keys`, `wifi.conf`, `rc.local`, the
+TV's SSH host keys (`ssh_host_keys`) and Bluetooth pairings (`bluetooth.tar`) are outside that folder, so they
+stay as they are. The new
 `debian.img` replaces the old one, including the packages you installed and the files you saved in it. Up to
 1.1, `authorized_keys` and `wifi.conf` lived in `netcast/mainline/`. Debian still reads them there when the root
 of the stick has none, but they go when you delete the folder, so move them to the root first.
 
-Up to 1.2, the host keys were inside `debian.img`, so every update gave the TV new ones and SSH warned
-that the host key had changed. To keep the ones you have, copy them to the stick before you update:
-`mkdir -p /mnt/stick/ssh_host_keys && cp /etc/ssh/ssh_host_*key* /mnt/stick/ssh_host_keys/` (as root).
+Up to 1.2, the host keys and Bluetooth pairings were only inside `debian.img`, so every update gave the TV
+new host keys (SSH warned that the host key had changed) and forgot paired devices. To keep the ones you have,
+copy them to the stick before you update (as root):
+```sh
+mkdir -p /mnt/stick/ssh_host_keys && cp /etc/ssh/ssh_host_*key* /mnt/stick/ssh_host_keys/
+tar -c -f /mnt/stick/bluetooth.tar -C /var/lib/bluetooth --exclude='./*/cache' .
+```
 
 ### SSH
 
@@ -186,6 +191,10 @@ recipes. Remove the `#` in front of the lines you want and fill in your own name
 - connecting a Bluetooth keyboard by its address. The first time, it pairs a keyboard that is in pairing
   mode. After that it reconnects the keyboard at boot, retrying for 2 minutes. A keyboard that asks for a
   code has to be paired once from the Bluetooth icon in the panel.
+
+Paired Bluetooth devices are kept in `bluetooth.tar` at the root of the stick, so they stay paired after an
+update. Debian saves it every few minutes and at shutdown, when the pairings changed, and restores it before
+Bluetooth starts. It holds the pairing keys. Delete it to start from a fresh image's empty list.
 
 The script starts once the network, Bluetooth and sound services have started. The network itself may not
 be up yet, so the recipes wait for it. Nothing waits for the script, and it can take as long as it needs. Put

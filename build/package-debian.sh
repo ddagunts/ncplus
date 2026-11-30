@@ -165,8 +165,8 @@ Install
 
 Updating
   Delete the old "netcast" folder and unzip the new release. Your authorized_keys, wifi.conf,
-  rc.local and the TV's SSH host keys (ssh_host_keys, saved at the first boot) at the root of the
-  stick stay as they are. The new debian.img replaces everything you
+  rc.local, the TV's SSH host keys (ssh_host_keys, saved at the first boot) and Bluetooth
+  pairings (bluetooth.tar) at the root of the stick stay as they are. The new debian.img replaces everything you
   installed or saved in the old one. Up to 1.1, authorized_keys and wifi.conf lived in
   netcast/mainline/. They are still read there when the root has none, but go away with that
   folder: move them to the root first.

@@ -1,0 +1,16 @@
+# Bluetooth pairings on the stick (bluetooth.tar at its root, netcast-btstate), so they survive
+# an update: restored before bluetoothd starts, saved after it stops (Before= reverses at
+# shutdown) and by netcast-btstate-save.timer while it runs.
+[Unit]
+Description=NetCast: Bluetooth pairings from/to the stick
+RequiresMountsFor=/mnt/stick /var/lib/bluetooth
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/netcast-btstate restore
+ExecStop=/usr/local/sbin/netcast-btstate save
+
+[Install]
+WantedBy=multi-user.target bluetooth.service
