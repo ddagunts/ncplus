@@ -144,8 +144,9 @@ Before you start
     can leave the TV permanently unbootable, and fire.sh refuses to boot. Don't bypass it.
     If your TV needs help passing the check, join #netcast on the openlgtv Discord.
   - For the network, a USB Ethernet adapter (ASIX AX88179/AX88772, Realtek RTL8152/8153,
-    SMSC95xx, CDC ECM/NCM) or a USB Wi-Fi adapter with an Atheros AR9170 chip (carl9170 driver,
-    e.g. Netgear WN111v2). The TV's built-in Wi-Fi has no Linux driver. Debian takes an address
+    SMSC95xx, CDC ECM/NCM) or a USB Wi-Fi adapter with an Atheros AR9170 chip (e.g. Netgear
+    WN111v2) or a Realtek RTL8822BU (e.g. TP-Link Archer T4U v3). The TV's built-in Wi-Fi has no
+    Linux driver. Debian takes an address
     by DHCP; with both plugged in, Ethernet is preferred.
   - A USB keyboard and mouse. The stick and the Ethernet adapter take two of the TV's USB ports,
     so the easy choice is a wireless keyboard + mouse set with one receiver.
