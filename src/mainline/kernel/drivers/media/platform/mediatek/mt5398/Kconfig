@@ -18,13 +18,14 @@ config VIDEO_MT5398_VPLANE
 	tristate "MediaTek MT5398 video plane (LG NetCast TVs)"
 	depends on VIDEO_DEV && OF && HAS_DMA
 	depends on DRM_MT5398_OSD || !DRM_MT5398_OSD
+	depends on VIDEO_MT5398_VDEC || !VIDEO_MT5398_VDEC
 	select VIDEOBUF2_DMA_CONTIG
 	select VIDEOBUF2_VMALLOC
 	help
 	  V4L2 video output device for the MT5398's video plane (B2R and
 	  the main video path, mixed under the OSD): NV12 up to 1920x1088
-	  (tiled by the CPU, scaled down to the 1280x720 plane if larger;
-	  DMABUFs from mt5398-vdec imported without a copy) or the
-	  decoder's own tiled format. Sets the path up for a
-	  720p source itself and switches the desktop's OSD plane off while
-	  a video streams.
+	  (tiled by the CPU into a 720p30 or 1080p60 plane; DMABUFs from
+	  mt5398-vdec of the plane's size scanned out directly, in the
+	  decoder's own tiles) or the decoder's tiled format. Sets the path
+	  up itself and switches the desktop's OSD plane off while a video
+	  streams.

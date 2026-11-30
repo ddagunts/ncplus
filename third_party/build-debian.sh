@@ -87,6 +87,11 @@ PKGS=(
 # the video plane's GStreamer sink (src/mainline/gst/build.sh)
 GSTSINK=$OUT/libgstnetcastsink.so
 [ -f "$GSTSINK" ] || { echo "missing $GSTSINK: run src/mainline/gst/build.sh first" >&2; exit 1; }
+# v4l2codecs (v4l2slh264dec) 1.26.2 with upstream fixes, so the decoder doesn't copy every 1080p
+# frame inside playbin (src/mainline/gst/build-v4l2codecs.sh); diverted over Debian's
+GSTV4L2=$OUT/libgstv4l2codecs.so
+GSTDIR=/usr/lib/arm-linux-gnueabihf/gstreamer-1.0
+[ -f "$GSTV4L2" ] || { echo "missing $GSTV4L2: run src/mainline/gst/build-v4l2codecs.sh first" >&2; exit 1; }
 
 # loadable kernel modules, from third_party/build-mainline.sh (it runs modules_install)
 MODS=$OUT/modules/lib/modules
@@ -111,6 +116,10 @@ mmdebstrap --mode=unshare --variant=minbase --architectures=armhf,armel \
 	--customize-hook='chown -R root:root "$1/usr/lib/modules" && chmod -R go-w "$1/usr/lib/modules"' \
 	--customize-hook="upload '$GSTSINK' /usr/lib/arm-linux-gnueabihf/gstreamer-1.0/libgstnetcastsink.so" \
 	--customize-hook='chmod 644 "$1/usr/lib/arm-linux-gnueabihf/gstreamer-1.0/libgstnetcastsink.so"' \
+	--customize-hook='v=$(chroot "$1" dpkg-query -W -f "\${Version}" gstreamer1.0-plugins-bad); case "$v" in 1.26.2-*) ;; *) echo "gstreamer1.0-plugins-bad is $v, build-v4l2codecs.sh is for 1.26.2" >&2; exit 1;; esac' \
+	--customize-hook="chroot \"\$1\" dpkg-divert --local --rename --divert /usr/lib/arm-linux-gnueabihf/libgstv4l2codecs.so.debian --add $GSTDIR/libgstv4l2codecs.so" \
+	--customize-hook="upload '$GSTV4L2' $GSTDIR/libgstv4l2codecs.so" \
+	--customize-hook="chmod 644 \"\$1$GSTDIR/libgstv4l2codecs.so\"" \
 	--customize-hook='mkdir -p "$1/root/.ssh"' \
 	--customize-hook="upload '$OUT/authorized_keys' /root/.ssh/authorized_keys" \
 	--customize-hook='chown -R root:root "$1/root/.ssh" && chmod 700 "$1/root/.ssh" && chmod 600 "$1/root/.ssh/authorized_keys"' \

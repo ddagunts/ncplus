@@ -15,17 +15,34 @@
  *                  Parole uses the video plane with no change to it.
  * GstVideoOverlay calls (the player's X window) are passed to ximagesink and ignored for the
  * video plane, which is always full screen.
+ *
+ * Environment, for measuring (defaults in brackets):
+ *   NETCASTSINK_DEADLINE_MS  v4l2sink processing-deadline and max-lateness [40]
+ *   NETCASTSINK_IO_MODE      v4l2sink io-mode, e.g. auto or dmabuf-import [chosen at the first
+ *                            caps: dmabuf-import behind a V4L2 stateless decoder (v4l2sl*),
+ *                            else auto]
+ *   NETCASTSINK_QOS          0: no QoS events upstream (diagnostic only) [1]
+ *   NETCASTSINK_STATS        a file: at each pause or stop, append v4l2sink's rendered and
+ *                            dropped (too late) frame counts since the last segment (seek)
+ *                            [none; GST_INFO either way]
  */
 #include <dirent.h>
 #include <stdio.h>
 #include <string.h>
 
 #include <gst/gst.h>
+#include <gst/video/video.h>
 #include <gst/video/videooverlay.h>
 
 #define PACKAGE "netcastsink"
 #define VERSION "1.0"
 #define PLANE_NAME "mt5398-vplane"
+/*
+ * A frame reaches the panel after vplane has tiled it (~15 ms at 1080p) and at the next B2R
+ * vsync (up to 33 ms at 30 Hz), not when v4l2sink queues it: push buffers that much early, and
+ * don't count them late (basesink's default max-lateness is 20 ms) for that delay.
+ */
+#define DEADLINE_MS 40
 
 #define GST_TYPE_NETCAST_SINK (gst_netcast_sink_get_type())
 G_DECLARE_FINAL_TYPE(GstNetcastSink, gst_netcast_sink, GST, NETCAST_SINK, GstBin)
@@ -34,6 +51,7 @@ struct _GstNetcastSink {
 	GstBin parent;
 	GstElement *sink;
 	gboolean plane;
+	gboolean io_chosen;		/* by the environment, or at the first caps */
 };
 
 GST_DEBUG_CATEGORY_STATIC(netcast_debug);
@@ -106,20 +124,145 @@ static gchar *find_plane(void)
 	return dev;
 }
 
+/* the environment's integer @name, or @def */
+static gint64 env_int(const char *name, gint64 def)
+{
+	const char *v = g_getenv(name);
+
+	return v && *v ? g_ascii_strtoll(v, NULL, 10) : def;
+}
+
+static void configure_plane_sink(GstNetcastSink *self, const gchar *dev)
+{
+	gint64 ms = env_int("NETCASTSINK_DEADLINE_MS", DEADLINE_MS);
+	const char *io = g_getenv("NETCASTSINK_IO_MODE");
+
+	/*
+	 * io-mode stays auto by default: v4l2sink copies each frame into the device's buffers
+	 * (~2 ms at 720p). dmabuf-import would save that for mt5398-vdec's buffers but refuses
+	 * the system-memory ones every software decoder produces.
+	 */
+	g_object_set(self->sink, "device", dev,
+		     "processing-deadline", (guint64)(ms * GST_MSECOND),
+		     "max-lateness", (gint64)(ms * GST_MSECOND), NULL);
+	if (io && *io) {
+		gst_util_set_object_arg(G_OBJECT(self->sink), "io-mode", io);
+		self->io_chosen = TRUE;
+	}
+	if (!env_int("NETCASTSINK_QOS", 1))
+		g_object_set(self->sink, "qos", FALSE, NULL);
+	GST_INFO_OBJECT(self, "deadline %" G_GINT64_FORMAT " ms, io-mode %s", ms,
+			io && *io ? io : "chosen at the first caps");
+}
+
+/*
+ * The allocation query on the bin's sink pad. v4l2sink refuses it when the query's caps differ
+ * from the caps its pool was set up with, even in fields it doesn't care about. That's always
+ * the case behind playbin's videoconvert: the decoder's caps carry no colorimetry and
+ * videoconvert (passthrough, forwarding the query unchanged) adds the bt709 v4l2sink offers.
+ * The decoder then sees no GstVideoMeta support and, at 1080p (1088 coded lines), copies every
+ * frame. v4l2sink handles GstVideoMeta in every io-mode, so say so when it refuses.
+ */
+static gboolean sink_query(GstPad *pad, GstObject *parent, GstQuery *query)
+{
+	GstPad *target = gst_ghost_pad_get_target(GST_GHOST_PAD(pad));
+	gboolean ret = FALSE;
+
+	/* what the ghost pad does by default: ask the pad it stands for */
+	if (target) {
+		ret = gst_pad_query(target, query);
+		gst_object_unref(target);
+	}
+
+	if (GST_QUERY_TYPE(query) == GST_QUERY_ALLOCATION && !ret &&
+	    GST_NETCAST_SINK(parent)->plane) {
+		GST_DEBUG_OBJECT(parent, "v4l2sink refused the allocation query: GstVideoMeta only");
+		gst_query_add_allocation_meta(query, GST_VIDEO_META_API_TYPE, NULL);
+		ret = TRUE;
+	}
+	return ret;
+}
+
+/*
+ * Is the element producing the buffers that reach @sinkpad a V4L2 stateless decoder
+ * (v4l2slh264dec & co.)? Walks upstream through bins (ghost pads) and through elements that pass
+ * buffers on (queues, playbin's stream synchronizer and converters: their internal links).
+ */
+static gboolean from_v4l2_decoder(GstPad *sinkpad)
+{
+	GstPad *pad = gst_pad_get_peer(sinkpad);	/* a src pad */
+	gboolean found = FALSE;
+	int hops;
+
+	for (hops = 0; pad && hops < 32 && !found; hops++) {
+		GstPad *next = NULL;
+
+		if (GST_IS_GHOST_PAD(pad)) {
+			/* a bin's src pad: on to what it stands for, inside the bin */
+			GstPad *internal = GST_PAD(gst_proxy_pad_get_internal(GST_PROXY_PAD(pad)));
+
+			if (internal) {
+				next = gst_pad_get_peer(internal);
+				gst_object_unref(internal);
+			}
+		} else {
+			GstElement *e = gst_pad_get_parent_element(pad);
+			GstIterator *it;
+			GValue v = G_VALUE_INIT;
+
+			if (e) {
+				GstElementFactory *f = gst_element_get_factory(e);
+				const gchar *name = f ? GST_OBJECT_NAME(f) : "";
+
+				GST_DEBUG_OBJECT(sinkpad, "upstream: %s (%s)", GST_OBJECT_NAME(e), name);
+				found = g_str_has_prefix(name, "v4l2sl");
+				gst_object_unref(e);
+			}
+			/* through the element: the sink pad this src pad is fed from */
+			it = found ? NULL : gst_pad_iterate_internal_links(pad);
+			if (it && gst_iterator_next(it, &v) == GST_ITERATOR_OK) {
+				next = gst_pad_get_peer(GST_PAD(g_value_get_object(&v)));
+				g_value_unset(&v);
+			}
+			if (it)
+				gst_iterator_free(it);
+		}
+		gst_object_unref(pad);
+		pad = next;
+	}
+	if (pad)
+		gst_object_unref(pad);
+	return found;
+}
+
+/*
+ * The first caps: choose v4l2sink's io-mode before it sets up its pool. Behind mt5398-vdec,
+ * dmabuf-import hands the decoder's buffers to mt5398-vplane, which then shows the decoder's
+ * tiled picture with no copy at all; software decoders' system memory needs auto (a copy).
+ */
+static gboolean sink_event(GstPad *pad, GstObject *parent, GstEvent *event)
+{
+	GstNetcastSink *self = GST_NETCAST_SINK(parent);
+
+	if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS && self->plane && !self->io_chosen) {
+		gboolean hw = from_v4l2_decoder(pad);
+
+		gst_util_set_object_arg(G_OBJECT(self->sink), "io-mode", hw ? "dmabuf-import" : "auto");
+		self->io_chosen = TRUE;
+		GST_INFO_OBJECT(self, "io-mode %s", hw ? "dmabuf-import (V4L2 decoder upstream)" : "auto");
+	}
+	return gst_pad_event_default(pad, parent, event);
+}
+
 static void gst_netcast_sink_init(GstNetcastSink *self)
 {
 	gchar *dev = find_plane();
-	GstPad *pad;
+	GstPad *pad, *ghost;
 
 	if (dev) {
 		self->sink = gst_element_factory_make("v4l2sink", NULL);
 		if (self->sink) {
-			/*
-			 * io-mode stays auto: v4l2sink copies each frame into the device's buffers
-			 * (~2 ms at 720p). dmabuf-import would save that for mt5398-vdec's buffers
-			 * but refuses the system-memory ones every software decoder produces.
-			 */
-			g_object_set(self->sink, "device", dev, NULL);
+			configure_plane_sink(self, dev);
 			self->plane = TRUE;
 		}
 		GST_INFO_OBJECT(self, "video plane %s%s", dev, self->sink ? "" : ", but no v4l2sink");
@@ -149,9 +292,47 @@ static void gst_netcast_sink_init(GstNetcastSink *self)
 		gst_object_unref(pad);
 		pad = gst_element_get_static_pad(filter, "sink");
 	}
-	gst_element_add_pad(GST_ELEMENT(self), gst_ghost_pad_new("sink", pad));
+	ghost = gst_ghost_pad_new("sink", pad);
+	gst_pad_set_query_function(ghost, sink_query);
+	gst_pad_set_event_function(ghost, sink_event);
+	gst_element_add_pad(GST_ELEMENT(self), ghost);
 	gst_object_unref(pad);
 	GST_OBJECT_FLAG_SET(self, GST_ELEMENT_FLAG_SINK);
+}
+
+/* v4l2sink's counts since it started: frames shown, and frames dropped as too late */
+static void log_stats(GstNetcastSink *self)
+{
+	const char *path = g_getenv("NETCASTSINK_STATS");
+	GstStructure *st = NULL;
+	guint64 rendered = 0, dropped = 0;
+	gdouble rate = 0;
+	FILE *f;
+
+	g_object_get(self->sink, "stats", &st, NULL);
+	if (!st)
+		return;
+	gst_structure_get_uint64(st, "rendered", &rendered);
+	gst_structure_get_uint64(st, "dropped", &dropped);
+	gst_structure_get_double(st, "average-rate", &rate);
+	gst_structure_free(st);
+	GST_INFO_OBJECT(self, "rendered %" G_GUINT64_FORMAT " dropped %" G_GUINT64_FORMAT
+			" average-rate %.2f", rendered, dropped, rate);
+	if (path && *path && (f = fopen(path, "a"))) {
+		fprintf(f, "rendered %" G_GUINT64_FORMAT " dropped %" G_GUINT64_FORMAT
+			" average-rate %.2f\n", rendered, dropped, rate);
+		fclose(f);
+	}
+}
+
+static GstStateChangeReturn gst_netcast_sink_change_state(GstElement *e, GstStateChange t)
+{
+	GstNetcastSink *self = GST_NETCAST_SINK(e);
+
+	/* basesink zeroes them on its own PLAYING -> PAUSED (and at each new segment) */
+	if (t == GST_STATE_CHANGE_PLAYING_TO_PAUSED && self->plane)
+		log_stats(self);
+	return GST_ELEMENT_CLASS(gst_netcast_sink_parent_class)->change_state(e, t);
 }
 
 static GstStaticPadTemplate sink_template =
@@ -161,6 +342,7 @@ static void gst_netcast_sink_class_init(GstNetcastSinkClass *klass)
 {
 	GstElementClass *ec = GST_ELEMENT_CLASS(klass);
 
+	ec->change_state = gst_netcast_sink_change_state;
 	gst_element_class_add_static_pad_template(ec, &sink_template);
 	gst_element_class_set_static_metadata(ec, "NetCast video plane sink", "Sink/Video",
 		"Shows video on the LG NetCast TV's video plane (mt5398-vplane), else in an X window",

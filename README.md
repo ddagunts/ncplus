@@ -63,13 +63,13 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | Bluetooth | with a USB dongle. An LE keyboard works |
 | GPU | OpenGL ES 2, off-screen and full screen. The desktop is drawn by the CPU |
 | Desktop | Xfce on Xorg, Firefox ESR, VLC, compressed swap |
-| Video | H.264 decoded by the TV's hardware and shown full screen on its video plane: Parole plays files that way, with sound. Smooth at 720p; 1080p is scaled to 720p and drops most of its frames for now. Other codecs on the CPU |
+| Video | H.264 decoded by the TV's hardware and shown full screen on its video plane, with no copy in between: Parole plays files that way, with sound. Smooth up to 1080p at 60 fps (the plane runs at 60 Hz, so 24/25 fps has an uneven cadence). Other codecs on the CPU |
 | Network shares | SMB 2.1/3 and NFS (v3, v4) clients. Built in 1.0, not tried on the TV yet |
 | Backlight | on/off |
 | LG remote | an ordinary input device (LG's own remotes only). Power shuts Debian down and puts the TV in standby. Three presses within 30 s force it off |
 | Reboot, watchdog | both return to LG's system. The kernel log survives in RAM |
 
-Not working: hardware decoding of codecs other than H.264, smooth 1080p video, the tuner, the HDMI inputs and the built-in Wi-Fi
+Not working: hardware decoding of codecs other than H.264, interlaced video, the tuner, the HDMI inputs and the built-in Wi-Fi
 
 ## Getting started
 
@@ -397,6 +397,8 @@ toolchain from [Building ncplus](docs/ncplus.md#building-ncplus).
 ```sh
 third_party/build-deps.sh kmod                # Bootlin toolchain, LG's GPL kernel source, nckexec.ko
 third_party/build-mainline.sh                 # Linux 6.12.119 + MT5398 drivers
+src/mainline/gst/build.sh                     # netcastsink (GStreamer sink for the video plane)
+src/mainline/gst/build-v4l2codecs.sh          # GStreamer's hardware decoder plugin, with fixes
 TMPDIR=/var/tmp third_party/build-debian.sh   # Debian 13 root image
 third_party/build-sgx.sh                      # GPU module and tests
 make -C src                                   # tools for LG's system

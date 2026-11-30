@@ -10,7 +10,8 @@
 # B2R is read three times 50 ms apart, so per-frame address flips show up.
 #
 #   stock:  TV on LG's firmware, telnet up; memscan from <stick>/netcast/tools/
-#   debian: root ssh on port 2222 to $NETCAST_SSH (e.g. root@<TV address>), /root/memscan
+#   debian: ssh on port 2222 to $NETCAST_SSH (root@<TV address>, or a user with passwordless sudo),
+#           memscan in /root or <stick>/netcast/tools/
 # EXTRA="0xf0036000 ..." adds pages (DRAM controller 0xf0007000, MJC 0xf0036000, LVDS 0xf0034000...).
 # Output: tv_dump/vplane/<label>-<target>/ (gitignored: LG register state).
 set -e
@@ -28,7 +29,11 @@ if [ "$TARGET" = stock ]; then
   T "[ -x $M ] || echo missing" | grep -q missing && M="$root/mainline/memscan"
 else
   T() { ssh -p 2222 -o ConnectTimeout=8 "${NETCAST_SSH:?set NETCAST_SSH=root@<TV address>}" "$1"; }
-  M=/root/memscan
+  # root, or a user with passwordless sudo; memscan in /root or on the stick (the release's tools/)
+  S=; [ "${NETCAST_SSH%%@*}" = root ] || S="sudo -n "
+  M=$(T "for m in /root/memscan /mnt/stick/netcast/tools/memscan; do ${S}test -x \$m && { echo \$m; break; }; done")
+  [ -n "$M" ] || { echo "no memscan on the TV" >&2; exit 1; }
+  M="$S$M"
 fi
 
 dump() { T "$M -d $1 ${2:-0x1000}" | grep -E '^[0-9a-f]{8}:' > "$OUT/$1.txt"; }

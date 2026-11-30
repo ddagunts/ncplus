@@ -28,16 +28,20 @@
  */
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/soc/mediatek/mt5398-vdec.h>
+#include <linux/spinlock.h>
 #include <linux/vmalloc.h>
 #include <linux/videodev2.h>
 #include <linux/workqueue.h>
@@ -184,10 +188,52 @@ static bool trace;
 module_param(trace, bool, 0644);
 MODULE_PARM_DESC(trace, "record register accesses in debugfs mt5398-vdec/trace");
 
+/*
+ * NV12: the CPU only reads the decoder's tiled copy (to untile it; the allocation's zeroing is
+ * flushed by the allocator), so it never holds dirty lines there and the invalidate after each
+ * decode is all that's needed. The clean + invalidate before as well made a 1080p picture 5.6 ms
+ * slower (33.2 -> 27.6 ms per job, 2026-11-30).
+ */
+static bool sync_before;
+module_param(sync_before, bool, 0644);
+MODULE_PARM_DESC(sync_before, "NV12: cache sync of the tiled copy before each decode too [default off]");
+
+/*
+ * NV12: once mt5398-vplane scans a CAPTURE buffer's tiled picture out itself (it found it through
+ * the buffer's dma-buf, mt5398_vdec_frame_scanout()), nothing reads that buffer's NV12 copy, so
+ * pictures decoded into it later skip the cache sync and the untile: a 1080p picture then costs
+ * the hardware decode alone (5.5 ms instead of about 20).
+ */
+static bool lazy_untile = true;
+module_param(lazy_untile, bool, 0644);
+MODULE_PARM_DESC(lazy_untile, "NV12: no NV12 copy for buffers the video plane shows tiled [default on]");
+
+/*
+ * NV12 mode: the tiled picture behind a CAPTURE buffer. Refcounted, as mt5398-vplane may still
+ * scan it out after the decoder freed its buffers; listed (by the CAPTURE plane's mem_priv,
+ * which is the priv of its dma-buf exports) while the decoder owns it.
+ */
+struct mt5398_vdec_frame {
+	struct kref ref;
+	struct list_head node;
+	void *mem_priv;
+	struct vdec_dev *v;
+	void *va;			/* cached */
+	dma_addr_t dma;
+	size_t size;
+	u32 width, height;
+	bool scanout;			/* the video plane shows it tiled: no NV12 copy needed */
+	struct work_struct free_work;
+};
+
+static LIST_HEAD(frames);
+static DEFINE_SPINLOCK(frames_lock);
+
 struct vdec_aux {
 	dma_addr_t mv;			/* motion vectors of the picture in this CAPTURE buffer */
 	void *mv_cookie;		/* dma_alloc_attrs' return (NO_KERNEL_MAPPING): needed to free */
-	void *tiled;			/* NV12 mode: the tiled picture (cached), or NULL */
+	struct mt5398_vdec_frame *frame;	/* NV12 mode */
+	void *tiled;			/* = frame->va, or NULL */
 	dma_addr_t tiled_dma;
 	size_t mv_size, tiled_size;
 };
@@ -204,7 +250,11 @@ struct vdec_dev {
 	int irq;
 	unsigned long decodes, irqs, irqs_empty, slices, errors;
 	unsigned int irq_gen;
-	u64 busy_ns;
+	/* debugfs "stats": per m2m job (decode + NV12 untile), and the untile part alone */
+	unsigned long jobs, untiles, untiles_skipped;
+	u64 busy_ns, busy_max_ns, untile_ns, untile_max_ns;
+	u64 hw_ns, hw_max_ns;		/* start to done */
+	u64 sync_dev_ns, sync_cpu_ns;	/* NV12: the cache syncs of the tiled copy, before and after */
 	struct workqueue_struct *wq;
 	struct work_struct run_work;
 	void *work;
@@ -642,6 +692,7 @@ static int decode_picture(struct vdec_ctx *ctx, struct vdec_run *run, u32 sc_off
 	bool weighted;
 	unsigned int gen;
 	u32 w, pps1;
+	u64 t;
 	int ret;
 
 	hw_reset(v);
@@ -806,8 +857,13 @@ static int decode_picture(struct vdec_ctx *ctx, struct vdec_run *run, u32 sc_off
 		rmw(v, R_AMV, AMV_CFG, 0, 0x20);
 
 	gen = READ_ONCE(v->irq_gen);
+	t = ktime_get_ns();
 	wr(v, R_AVLD, AVLD_START, 1);
-	return wait_done(v, gen);
+	ret = wait_done(v, gen);
+	t = ktime_get_ns() - t;
+	v->hw_ns += t;
+	v->hw_max_ns = max(v->hw_max_ns, t);
+	return ret;
 }
 
 static irqreturn_t vdec_irq(int irq, void *priv)
@@ -984,8 +1040,12 @@ static int decode(struct vdec_ctx *ctx, struct vdec_run *run)
 		dev_err(v->dev, "no slice in the buffer (%u bytes)\n", len);
 		return -EINVAL;
 	}
-	if (aux->tiled)
+	if (aux->tiled && sync_before) {
+		u64 t = ktime_get_ns();
+
 		dma_sync_single_for_device(v->dev, aux->tiled_dma, aux->tiled_size, DMA_BIDIRECTIONAL);
+		v->sync_dev_ns += ktime_get_ns() - t;
+	}
 	/*
 	 * One hardware run per picture, started at its first slice: the decoder finds and parses
 	 * the following slices' headers itself (LG's driver does the same: one start, one
@@ -995,14 +1055,23 @@ static int decode(struct vdec_ctx *ctx, struct vdec_run *run)
 	err = decode_picture(ctx, run, off[0], hdr[0]);
 	if (!err)
 		v->slices++;
-	if (aux->tiled) {
+	if (aux->tiled && lazy_untile && READ_ONCE(aux->frame->scanout)) {
+		v->untiles_skipped++;
+	} else if (aux->tiled) {
 		struct v4l2_pix_format_mplane *f = &ctx->decoded_fmt.fmt.pix_mp;
 		u8 *dst = vb2_plane_vaddr(&run->dst->vb2_buf, 0);
+		u64 t = ktime_get_ns();
 
 		dma_sync_single_for_cpu(v->dev, aux->tiled_dma, aux->tiled_size, DMA_BIDIRECTIONAL);
+		v->sync_cpu_ns += ktime_get_ns() - t;
 		if (!dst)
 			return -EFAULT;
+		t = ktime_get_ns();
 		untile(dst, f->plane_fmt[0].bytesperline, aux->tiled, f->width, f->height);
+		t = ktime_get_ns() - t;
+		v->untiles++;
+		v->untile_ns += t;
+		v->untile_max_ns = max(v->untile_max_ns, t);
 	}
 	return err;
 }
@@ -1040,7 +1109,10 @@ static void run_work(struct work_struct *work)
 		state = VB2_BUF_STATE_ERROR;
 		v->errors++;
 	}
-	v->busy_ns += ktime_get_ns() - t0;
+	t0 = ktime_get_ns() - t0;
+	v->jobs++;
+	v->busy_ns += t0;
+	v->busy_max_ns = max(v->busy_max_ns, t0);
 	if (state == VB2_BUF_STATE_DONE)
 		vb2_set_plane_payload(&run.dst->vb2_buf, 0, ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
 	if (req)
@@ -1297,6 +1369,97 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
 
 /* ---- queues ---- */
 
+/* ---- tiled frames, shared with mt5398-vplane ---- */
+
+static void frame_free_work(struct work_struct *w)
+{
+	struct mt5398_vdec_frame *f = container_of(w, struct mt5398_vdec_frame, free_work);
+
+	dma_free_noncoherent(f->v->dev, f->size, f->va, f->dma, DMA_BIDIRECTIONAL);
+	kfree(f);
+}
+
+/* the last reference may go in mt5398-vplane's interrupt handler: free from the decoder's queue */
+static void frame_release(struct kref *ref)
+{
+	struct mt5398_vdec_frame *f = container_of(ref, struct mt5398_vdec_frame, ref);
+
+	queue_work(f->v->wq, &f->free_work);
+}
+
+static struct mt5398_vdec_frame *frame_new(struct vdec_dev *v, void *mem_priv, u32 w, u32 h)
+{
+	struct mt5398_vdec_frame *f = kzalloc(sizeof(*f), GFP_KERNEL);
+
+	if (!f)
+		return NULL;
+	f->size = tiled_luma_size(w, h) * 3 / 2;
+	f->va = dma_alloc_noncoherent(v->dev, f->size, &f->dma, DMA_BIDIRECTIONAL, GFP_KERNEL);
+	if (!f->va) {
+		kfree(f);
+		return NULL;
+	}
+	kref_init(&f->ref);
+	INIT_WORK(&f->free_work, frame_free_work);
+	f->v = v;
+	f->mem_priv = mem_priv;
+	f->width = w;
+	f->height = h;
+	spin_lock(&frames_lock);
+	list_add(&f->node, &frames);
+	spin_unlock(&frames_lock);
+	return f;
+}
+
+/* the decoder lets go of a frame: not found by its dma-buf any more */
+static void frame_unlist_put(struct mt5398_vdec_frame *f)
+{
+	spin_lock(&frames_lock);
+	list_del(&f->node);
+	spin_unlock(&frames_lock);
+	kref_put(&f->ref, frame_release);
+}
+
+struct mt5398_vdec_frame *mt5398_vdec_frame_get(struct dma_buf *dbuf,
+						struct mt5398_vdec_frame_info *info)
+{
+	struct mt5398_vdec_frame *f, *found = NULL;
+	unsigned long flags;
+
+	if (!dbuf)
+		return NULL;
+	spin_lock_irqsave(&frames_lock, flags);
+	list_for_each_entry(f, &frames, node) {
+		if (f->mem_priv == dbuf->priv) {
+			kref_get(&f->ref);
+			found = f;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&frames_lock, flags);
+	if (found && info) {
+		info->luma = found->dma;
+		info->width = found->width;
+		info->height = found->height;
+		info->stride = tiled_stride(found->width);
+	}
+	return found;
+}
+EXPORT_SYMBOL_GPL(mt5398_vdec_frame_get);
+
+void mt5398_vdec_frame_scanout(struct mt5398_vdec_frame *f)
+{
+	WRITE_ONCE(f->scanout, true);
+}
+EXPORT_SYMBOL_GPL(mt5398_vdec_frame_scanout);
+
+void mt5398_vdec_frame_put(struct mt5398_vdec_frame *f)
+{
+	if (f)
+		kref_put(&f->ref, frame_release);
+}
+EXPORT_SYMBOL_GPL(mt5398_vdec_frame_put);
+
 static int vdec_queue_setup(struct vb2_queue *q, unsigned int *nbufs, unsigned int *nplanes,
 			    unsigned int sizes[], struct device *alloc_devs[])
 {
@@ -1328,13 +1491,14 @@ static int vdec_buf_init(struct vb2_buffer *vb)
 	if (!aux->mv_cookie)
 		goto nomem;
 	if (!native_fmt(ctx)) {
-		aux->tiled_size = tiled_luma_size(f->width, f->height) * 3 / 2;
-		aux->tiled = dma_alloc_noncoherent(dev, aux->tiled_size, &aux->tiled_dma,
-						   DMA_BIDIRECTIONAL, GFP_KERNEL);
-		if (!aux->tiled) {
+		aux->frame = frame_new(ctx->v, vb->planes[0].mem_priv, f->width, f->height);
+		if (!aux->frame) {
 			dma_free_attrs(dev, aux->mv_size, aux->mv_cookie, aux->mv, DMA_ATTR_NO_KERNEL_MAPPING);
 			goto nomem;
 		}
+		aux->tiled = aux->frame->va;
+		aux->tiled_dma = aux->frame->dma;
+		aux->tiled_size = aux->frame->size;
 	}
 	return 0;
 nomem:
@@ -1351,8 +1515,8 @@ static void vdec_buf_cleanup(struct vb2_buffer *vb)
 	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) || vb->index >= MAX_BUFS)
 		return;
 	aux = &ctx->aux[vb->index];
-	if (aux->tiled)
-		dma_free_noncoherent(dev, aux->tiled_size, aux->tiled, aux->tiled_dma, DMA_BIDIRECTIONAL);
+	if (aux->frame)
+		frame_unlist_put(aux->frame);
 	if (aux->mv_cookie)
 		dma_free_attrs(dev, aux->mv_size, aux->mv_cookie, aux->mv, DMA_ATTR_NO_KERNEL_MAPPING);
 	memset(aux, 0, sizeof(*aux));
@@ -1562,9 +1726,47 @@ static int stats_show(struct seq_file *m, void *p)
 
 	seq_printf(m, "errors %lu pictures %lu decodes %lu irqs %lu irqs-empty %lu busy-ms %llu\n",
 		   v->errors, v->slices, v->decodes, v->irqs, v->irqs_empty, div_u64(v->busy_ns, 1000000));
+	/* busy = one job: hardware decode + (NV12) untile; hw = busy - untile */
+	seq_printf(m, "jobs %lu busy-us-avg %llu busy-us-max %llu untiles %lu untile-us-avg %llu untile-us-max %llu\n",
+		   v->jobs, v->jobs ? div64_u64(v->busy_ns, v->jobs * 1000ULL) : 0,
+		   div_u64(v->busy_max_ns, 1000), v->untiles,
+		   v->untiles ? div64_u64(v->untile_ns, v->untiles * 1000ULL) : 0,
+		   div_u64(v->untile_max_ns, 1000));
+	/* the rest of busy is the slice header and register setup */
+	seq_printf(m, "untiles-skipped %lu (shown tiled by the video plane)\n", v->untiles_skipped);
+	seq_printf(m, "hw-us-avg %llu hw-us-max %llu sync-dev-us-avg %llu sync-cpu-us-avg %llu\n",
+		   v->decodes ? div64_u64(v->hw_ns, v->decodes * 1000ULL) : 0,
+		   div_u64(v->hw_max_ns, 1000),
+		   v->untiles ? div64_u64(v->sync_dev_ns, v->untiles * 1000ULL) : 0,
+		   v->untiles ? div64_u64(v->sync_cpu_ns, v->untiles * 1000ULL) : 0);
 	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(stats);
+
+static int stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, stats_show, inode->i_private);
+}
+
+/* any write zeroes the counters ("echo 0 > stats") */
+static ssize_t stats_write(struct file *file, const char __user *buf, size_t len, loff_t *pos)
+{
+	struct vdec_dev *v = ((struct seq_file *)file->private_data)->private;
+
+	v->errors = v->slices = v->decodes = v->irqs = v->irqs_empty = 0;
+	v->jobs = v->untiles = v->untiles_skipped = 0;
+	v->busy_ns = v->busy_max_ns = v->untile_ns = v->untile_max_ns = 0;
+	v->hw_ns = v->hw_max_ns = v->sync_dev_ns = v->sync_cpu_ns = 0;
+	return len;
+}
+
+static const struct file_operations stats_fops = {
+	.owner = THIS_MODULE,
+	.open = stats_open,
+	.read = seq_read,
+	.write = stats_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
 
 static int trace_open(struct inode *inode, struct file *file)
 {
@@ -1712,7 +1914,7 @@ static int vdec_probe(struct platform_device *pdev)
 
 	v->dbg = debugfs_create_dir(DRV_NAME, NULL);
 	debugfs_create_file("trace", 0600, v->dbg, v, &trace_fops);
-	debugfs_create_file("stats", 0400, v->dbg, v, &stats_fops);
+	debugfs_create_file("stats", 0600, v->dbg, v, &stats_fops);
 	dev_info(dev, "H.264 decoder on /dev/video%d, irq %d, work buffer %pad\n",
 		 v->vdev.num, v->irq, &v->work_dma);
 	return 0;

@@ -11,31 +11,37 @@
  * to 32 lines (what mt5398-vdec writes, its V4L2_PIX_FMT_MT5398_TILED).
  *
  * Nothing here comes from LG code. LG's stock software leaves the path set up for whatever
- * input it last showed (usually the muted analog tuner). The driver sets it up for a 1280x720
- * B2R source at the first stream start: the B2R clock and channel registers as LG's player
- * leaves them for 720p (their meanings from the order in which LG's _VDP_Hal* functions write
- * them), the path words from mt5398-vplane-path.h (read back from the hardware while LG's
- * player showed 720p), then the path's import triggers, which latch the new sizes (as LG's
- * video resolution manager fires them after a mode change). Without the MJC words or the
- * triggers the panel stays black.
+ * input it last showed (usually the muted analog tuner). The driver sets it up at stream start
+ * for one of two B2R modes, and again whenever the mode changes:
+ *   720p    1280x720 at 30 Hz (LG's timing for a 30 fps 720p clip), scaled up by the path;
+ *   1080p   1920x1080 at 60 Hz (LG's timing for a 60 fps 1080p clip), shown 1:1.
+ * Per mode: the B2R clock and channel registers as LG's player leaves them (their meanings from
+ * the order in which LG's _VDP_Hal* functions write them), the path words from
+ * mt5398-vplane-path*.h (read back from the hardware while LG's player showed that size), then
+ * the path's import triggers, which latch the new sizes (as LG's video resolution manager fires
+ * them after a mode change). Without the MJC words or the triggers the panel stays black.
  *
  * Formats on the OUTPUT queue (multi-planar API, one plane):
  *   NV12   any size up to 1920x1088 (even); the CPU tiles each frame into one of the driver's
- *          scanout buffers, centred on black, and the buffer is returned at once; pictures
- *          larger than 1280x720 are scaled down to fit while tiling (nearest neighbour).
- *          vmalloc buffers, so DMABUFs from mt5398-vdec's NV12 CAPTURE queue import with no
- *          copy.
- *   MT64   the tiled layout, 1280x720 only; the buffer itself is scanned out (dma-contig, from
- *          the DT's memory-region) and returned when the next one is on screen.
- * Flips happen on B2R's vsync interrupt (+0x30c bit 4); B2R runs 720p at 30 Hz (LG's timing for
- * a 30 fps clip), so a queue faster than that shows the latest frame each vsync.
+ *          scanout buffers, centred on black, and the buffer is returned at once. Up to
+ *          1280x720 uses the 720p mode, anything larger the 1080p mode (allow_1080p=0: 720p,
+ *          scaled down while tiling, nearest neighbour). vmalloc buffers, so DMABUFs from
+ *          mt5398-vdec's NV12 CAPTURE queue import with no copy. Better still, when such a
+ *          DMABUF's picture is exactly the mode's size, B2R scans out the decoder's own tiled
+ *          picture behind it (mt5398_vdec_frame_get()) and nothing is tiled by the CPU; the
+ *          decoder then skips its NV12 copy for that buffer too (its lazy_untile).
+ *   MT64   the tiled layout, 1280x720 or 1920x1080 (tiles padded to 1088 lines); the buffer
+ *          itself is scanned out (dma-contig, from the DT's memory-region) and returned when
+ *          the next one is on screen.
+ * Flips happen on B2R's vsync interrupt (+0x30c bit 4), so a queue faster than the mode's rate
+ * shows the latest frame each vsync.
  *
  * While streaming, OSD plane 3 (the desktop, opaque) is switched off through mt5398_osd, so
  * the video fills the panel; hide_osd=0 keeps it on.
  *
- * Not done: other source sizes (the scaler ratios and B2R timing for them), B2R rates other
- * than 30 Hz, a window inside the desktop, interlaced sources, audio/video sync beyond
- * "show the latest frame at the next vsync".
+ * Not done: B2R rates per clip (LG uses 50/48 Hz panel timings for 25/50/24 fps), 720p at
+ * 60 Hz, a window inside the desktop, interlaced sources, audio/video sync beyond "show the
+ * latest frame at the next vsync".
  */
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -51,9 +57,11 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mt5398-osd.h>
+#include <linux/soc/mediatek/mt5398-vdec.h>
 #include <linux/spinlock.h>
 #include <linux/videodev2.h>
 #include <linux/workqueue.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-dma-contig.h>
@@ -61,17 +69,16 @@
 #include <media/videobuf2-vmalloc.h>
 
 #include "mt5398-vplane-path.h"
+#include "mt5398-vplane-path-1080p.h"
 
 #define DRV_NAME "mt5398-vplane"
 
 #define V4L2_PIX_FMT_MT5398_TILED v4l2_fourcc('M', 'T', '6', '4')
 
-/* the one B2R mode set up here: 1280x720 */
-#define VP_W		1280
-#define VP_H		720
-#define VP_LUMA		(VP_W * ALIGN(VP_H, 32))		/* 64x32 tiles */
-#define VP_SIZE		(VP_LUMA * 3 / 2)
-#define NV12_MAX_W	1920	/* larger NV12 is scaled down by the CPU while tiling */
+/* the largest B2R mode (1080p): scanout buffers and row buffers are sized for it */
+#define VP_MAX_W	1920
+#define VP_MAX_SIZE	(VP_MAX_W * ALIGN(1080, 32) * 3 / 2)
+#define NV12_MAX_W	1920	/* larger NV12 than the mode is scaled down while tiling */
 #define NV12_MAX_H	1088
 #define NSCAN		4	/* NV12: shown, the one before it (still latching), pending, writing */
 
@@ -91,28 +98,77 @@
 #define B2R_IRQ_HD	BIT(4)
 #define B2R_IRQ_SD	BIT(5)
 
-/* CKGEN words LG's player sets with B2R (+0x228 bit 0 = B2R clock on, last) */
+/*
+ * CKGEN words LG's player sets with B2R (+0x228 bit 0 = B2R clock on, last). +0x22c is the B2R
+ * pixel clock, 216 MHz * M / N with N << 16 | M: 125/364 = 74.18 MHz (720p30, i.e. 29.97 Hz),
+ * 11/16 = 148.5 MHz (1080p60). +0x378 follows the frame rate (about 250.3 per Hz: 0x1d55 at
+ * 30, 0x3aaa at 60). Captured 2026-11-26 (720p) and 2026-11-30 (1080p, LG's player at 24, 25,
+ * 30, 50 and 60 fps).
+ */
 static const u32 ckgen_720p30[][2] = {
-	{ 0x22c, 0x016c007d },	/* B2R clock divider */
+	{ 0x22c, 0x016c007d },
 	{ 0x378, 0x80001d55 },
+	{ 0x394, 0x00000002 },
+};
+static const u32 ckgen_1080p60[][2] = {
+	{ 0x22c, 0x0010000b },
+	{ 0x378, 0x80003aaa },
 	{ 0x394, 0x00000002 },
 };
 #define CKGEN_B2R_ON	0x228
 
-/* the HD channel's mode words for 1280x720 at 30 Hz, as LG's player leaves them */
+/* the HD channel's mode words, as LG's player leaves them */
 static const u32 b2r_720p30[][2] = {
 	{ 0x008, 0x00000808 }, { 0x00c, 0 }, { 0x010, 0 }, { 0x014, 0 },
 	{ 0x018, 0x00108080 },
-	{ B2R_SIZE, (VP_W / 2) | VP_H << 20 },
-	{ B2R_TIMING, 0x02ed0ce3 },	/* 1650 x 750 */
+	{ B2R_SIZE, (1280 / 2) | 720 << 20 },
+	{ B2R_TIMING, 0x02ed0ce3 },	/* 3300 x 750 (htotal - 1 | (vtotal - 1) << 16) */
 	{ 0x024, 0x00020005 },
-	{ B2R_PITCH, VP_W / 16 },
+	{ B2R_PITCH, 1280 / 16 },
 	{ 0x02c, 0x00a08403 },
 	{ 0x034, 0x0080087f }, { 0x038, 0 },
 	{ 0x044, 0x001f001f }, { 0x048, 0 }, { 0x04c, 0 },
 	{ 0x058, 0x0000ff00 }, { 0x05c, 0 },
 };
-#define B2R_SHARED_720P	0x00010089
+static const u32 b2r_1080p60[][2] = {
+	{ 0x008, 0x00000808 }, { 0x00c, 0 }, { 0x010, 0 }, { 0x014, 0 },
+	{ 0x018, 0x00108080 },
+	{ B2R_SIZE, (1920 / 2) | 1080 << 20 },
+	{ B2R_TIMING, 0x04640897 },	/* 2200 x 1125 */
+	{ 0x024, 0x00000007 },
+	{ B2R_PITCH, 1920 / 16 },
+	{ 0x02c, 0x00a08401 },
+	{ 0x034, 0x0080087f }, { 0x038, 0 },
+	{ 0x044, 0x001f001f }, { 0x048, 0 }, { 0x04c, 0 },
+	{ 0x058, 0x0000ff00 }, { 0x05c, 0 },
+};
+#define B2R_SHARED_VAL	0x00010089	/* the same for both modes */
+
+struct vp_mode {
+	const char *name;
+	u32 w, h;			/* B2R picture; tiles are padded to 32 lines */
+	const u32 (*ckgen)[2];
+	unsigned int n_ckgen;
+	const u32 (*b2r)[2];
+	unsigned int n_b2r;
+	const u32 (*path)[2];
+	unsigned int n_path;
+};
+
+#define VP_TABLE(t) t, ARRAY_SIZE(t)
+static const struct vp_mode vp_modes[] = {
+	{ "720p30", 1280, 720, VP_TABLE(ckgen_720p30), VP_TABLE(b2r_720p30),
+	  VP_TABLE(vplane_path_720p) },
+	{ "1080p60", 1920, 1080, VP_TABLE(ckgen_1080p60), VP_TABLE(b2r_1080p60),
+	  VP_TABLE(vplane_path_1080p) },
+};
+#define MODE_720P	(&vp_modes[0])
+#define MODE_1080P	(&vp_modes[1])
+
+static u32 mode_luma(const struct vp_mode *m)
+{
+	return m->w * ALIGN(m->h, 32);		/* 64x32 tiles */
+}
 
 /* the main path's import triggers (bits set, except the scaler's, which is pulsed) */
 #define PDS_IMPORT	0xf0023164	/* bit 4 */
@@ -124,6 +180,39 @@ static bool hide_osd = true;
 module_param(hide_osd, bool, 0644);
 MODULE_PARM_DESC(hide_osd, "switch the OSD (desktop) off while a video is streaming [default on]");
 
+static bool direct = true;
+module_param(direct, bool, 0644);
+MODULE_PARM_DESC(direct, "NV12 DMABUFs from mt5398-vdec of the mode's size: scan out the decoder's "
+		 "tiled picture instead of tiling the NV12 copy [default on]");
+
+/*
+ * NV12 direct holds up to three queue buffers (pending, on screen, and the one B2R read until
+ * the last vsync), each for longer when a 24/25 fps frame stays up for 2-3 vsyncs. v4l2sink's
+ * dmabuf-import keeps two of its own unless told, then waits for each DQBUF, and its upstream
+ * drops frames as late: 4 fixed 30/50/60 fps (50% -> 98% at 1080p60), 6 also 24/25 (65% ->
+ * 100% at 1080p25), 8 gained nothing (2026-11-30).
+ */
+static unsigned int min_buffers = 6;
+module_param(min_buffers, uint, 0444);
+MODULE_PARM_DESC(min_buffers, "V4L2_CID_MIN_BUFFERS_FOR_OUTPUT: queue buffers userspace should "
+		 "keep [default 6]");
+
+static bool allow_1080p = true;
+module_param(allow_1080p, bool, 0644);
+MODULE_PARM_DESC(allow_1080p, "use the 1080p60 mode for sources larger than 1280x720; off: "
+		 "scale them down to the 720p mode [default on]");
+
+/* the mode for a source of this format and size */
+static const struct vp_mode *pick_mode(u32 w, u32 h)
+{
+	return allow_1080p && (w > 1280 || h > 720) ? MODE_1080P : MODE_720P;
+}
+
+static bool tile_unbound;
+module_param(tile_unbound, bool, 0644);
+MODULE_PARM_DESC(tile_unbound, "NV12: tile on an unbound high-priority workqueue (any CPU) instead of "
+		 "the CPU that queued the work [default off]");
+
 /* path register windows, in the DT's reg order after "b2r" */
 enum { W_CKGEN, W_PATH, W_POST, W_TIMING, W_MJC, W_NUM };
 static const char *const win_names[W_NUM] = { "ckgen", "path", "post", "timing", "mjc" };
@@ -131,6 +220,10 @@ static const char *const win_names[W_NUM] = { "ckgen", "path", "post", "timing",
 struct vplane_buf {
 	struct vb2_v4l2_buffer vb;
 	struct list_head list;
+	u64 t_queued;			/* ktime ns at buf_queue */
+	u32 chroma_h;			/* NV12: CbCr starts at this many lines (the decoder pads to 1088) */
+	struct mt5398_vdec_frame *frame;	/* NV12 direct: the decoder's tiled picture, shown */
+	dma_addr_t tiled;
 };
 
 struct vplane_scan {
@@ -147,21 +240,25 @@ struct vplane_slot {
 struct vplane {
 	struct device *dev;
 	struct v4l2_device v4l2;
+	struct v4l2_ctrl_handler hdl;
 	struct video_device vdev;
 	struct mutex lock;		/* vdev and queue */
 	struct vb2_queue queue;
 	struct v4l2_pix_format_mplane fmt;
+	const struct vp_mode *mode;	/* for fmt */
 
 	void __iomem *b2r;
 	struct { phys_addr_t phys; resource_size_t size; void __iomem *va; } win[W_NUM];
-	bool hw_ready;			/* the path has been set up for 720p */
+	const struct vp_mode *hw_mode;	/* what the path is set up for, or NULL (as LG left it) */
 
 	struct vplane_scan scan[NSCAN];
+	struct workqueue_struct *wq;	/* tile_unbound */
+	struct workqueue_struct *tile_wq; /* the one in use, chosen at stream on */
 	struct work_struct tile_work;
 	/* NV12: where the picture goes (place_picture), the scaled row and its source columns */
 	u32 dw, dh, ox, oy;
-	u16 xmap[VP_W];
-	u8 line[VP_W];
+	u16 xmap[VP_MAX_W];
+	u8 line[VP_MAX_W];
 
 	/* Under slock. */
 	spinlock_t slock;
@@ -169,7 +266,10 @@ struct vplane {
 	struct list_head queued;
 	struct vplane_slot pending, shown, prev;
 	unsigned int scan_busy;		/* NV12: bit per scanout buffer being written */
-	u64 n_irq, n_flip, n_drop, n_tiled, tile_ns;
+	u64 scan_t[NSCAN];		/* NV12: when the frame now in each scanout buffer was queued */
+	/* debugfs "stats" */
+	u64 n_irq, n_flip, n_drop, n_tiled, n_queued, n_nofree, n_direct, tile_ns, tile_max_ns;
+	u64 lat_ns, lat_max_ns;		/* buf_queue to the flip that shows the frame */
 
 	struct dentry *dbg;
 };
@@ -211,27 +311,30 @@ static void path_set_bits(struct vplane *vp, u32 phys, u32 set, u32 clr)
 
 static void b2r_show(struct vplane *vp, dma_addr_t luma)
 {
+	u32 c = luma + mode_luma(vp->mode);
+
 	writel(luma, vp->b2r + B2R_Y);
-	writel(luma + VP_LUMA, vp->b2r + B2R_C);
+	writel(c, vp->b2r + B2R_C);
 	writel(luma, vp->b2r + B2R_RV_Y);
-	writel(luma + VP_LUMA, vp->b2r + B2R_RV_C);
+	writel(c, vp->b2r + B2R_RV_C);
 }
 
-/* B2R clock and 720p30 mode, the path table, the import triggers; B2R shows @luma. Sleeps. */
+/* B2R clock and mode, the path table, the import triggers for vp->mode; B2R shows @luma. Sleeps. */
 static void vplane_hw_setup(struct vplane *vp, dma_addr_t luma)
 {
+	const struct vp_mode *m = vp->mode;
 	void __iomem *ck = vp->win[W_CKGEN].va;
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(ckgen_720p30); i++)
-		writel(ckgen_720p30[i][1], ck + ckgen_720p30[i][0]);
+	for (i = 0; i < m->n_ckgen; i++)
+		writel(m->ckgen[i][1], ck + m->ckgen[i][0]);
 	writel(readl(ck + CKGEN_B2R_ON) | 1, ck + CKGEN_B2R_ON);
 
 	writel(0, vp->b2r + B2R_ENABLE);
 	b2r_show(vp, luma);
-	for (i = 0; i < ARRAY_SIZE(b2r_720p30); i++)
-		writel(b2r_720p30[i][1], vp->b2r + b2r_720p30[i][0]);
-	writel(B2R_SHARED_720P, vp->b2r + B2R_SHARED);
+	for (i = 0; i < m->n_b2r; i++)
+		writel(m->b2r[i][1], vp->b2r + m->b2r[i][0]);
+	writel(B2R_SHARED_VAL, vp->b2r + B2R_SHARED);
 	writel(0x11, vp->b2r + B2R_ENABLE);
 	writel(0x15, vp->b2r + B2R_ENABLE);
 	writel(readl(vp->b2r + B2R_UPDATE) | 1, vp->b2r + B2R_UPDATE);
@@ -242,8 +345,8 @@ static void vplane_hw_setup(struct vplane *vp, dma_addr_t luma)
 	 * input's sizes and the panel stays black (seen on a cold boot).
 	 */
 	msleep(100);
-	for (i = 0; i < ARRAY_SIZE(vplane_path_720p); i++)
-		writel(vplane_path_720p[i][1], path_reg(vp, vplane_path_720p[i][0]));
+	for (i = 0; i < m->n_path; i++)
+		writel(m->path[i][1], path_reg(vp, m->path[i][0]));
 	msleep(50);
 
 	path_set_bits(vp, PDS_IMPORT, BIT(4), 0);
@@ -252,22 +355,27 @@ static void vplane_hw_setup(struct vplane *vp, dma_addr_t luma)
 	path_set_bits(vp, SCALER_IMPORT, BIT(1), 0);
 	path_set_bits(vp, SCALER_IMPORT, 0, BIT(1));
 
-	dev_info(vp->dev, "video path set up for %ux%u (%zu path words)\n", VP_W, VP_H,
-		 ARRAY_SIZE(vplane_path_720p));
+	vp->hw_mode = m;
+	dev_info(vp->dev, "video path set up for %s (%u path words)\n", m->name, m->n_path);
 }
 
 /* ---- NV12 -> tiled ---- */
 
-static void fill_black(void *dst)
+static void fill_black(const struct vplane *vp, void *dst)
 {
-	memset(dst, 0x10, VP_LUMA);
-	memset(dst + VP_LUMA, 0x80, VP_LUMA / 2);
+	u32 luma = mode_luma(vp->mode);
+
+	memset(dst, 0x10, luma);
+	memset(dst + luma, 0x80, luma / 2);
 }
 
-/* One row of a plane into the tiles (th lines, tb bytes per tile) at line dy, column ox. */
-static void put_row(u8 *plane, u32 th, u32 tb, u32 dy, u32 ox, const u8 *row, u32 len)
+/*
+ * One row of a plane into the tiles (th lines, tb bytes per tile, picture pw wide) at line dy,
+ * column ox.
+ */
+static void put_row(u8 *plane, u32 pw, u32 th, u32 tb, u32 dy, u32 ox, const u8 *row, u32 len)
 {
-	u8 *d = plane + (dy / th) * (VP_W * th) + (dy % th) * 64 + (ox / 64) * tb;
+	u8 *d = plane + (dy / th) * (pw * th) + (dy % th) * 64 + (ox / 64) * tb;
 	u32 x;
 
 	for (x = 0; x < len; x += 64, d += tb)
@@ -280,12 +388,12 @@ static void put_row(u8 *plane, u32 th, u32 tb, u32 dy, u32 ox, const u8 *row, u3
  * pictures are scaled down (nearest neighbour, columns from xmap). Only the picture's
  * area is written.
  */
-static void tile_nv12(struct vplane *vp, void *dst, const u8 *src)
+static void tile_nv12(struct vplane *vp, void *dst, const u8 *src, u32 chroma_h)
 {
 	const struct v4l2_pix_format_mplane *f = &vp->fmt;
 	u32 bpl = f->plane_fmt[0].bytesperline, w = f->width, h = f->height;
-	u32 dw = vp->dw, dh = vp->dh, ox = vp->ox, oy = vp->oy, x, y;
-	const u8 *csrc = src + bpl * h;
+	u32 dw = vp->dw, dh = vp->dh, ox = vp->ox, oy = vp->oy, pw = vp->mode->w, x, y;
+	const u8 *csrc = src + bpl * chroma_h;
 	bool scale = dw != w || dh != h;
 	u8 *line = vp->line;
 
@@ -297,7 +405,7 @@ static void tile_nv12(struct vplane *vp, void *dst, const u8 *src)
 				line[x] = s[vp->xmap[x]];
 			s = line;
 		}
-		put_row(dst, 32, 2048, oy + y, ox, s, dw);
+		put_row(dst, pw, 32, 2048, oy + y, ox, s, dw);
 	}
 	for (y = 0; y < dh / 2; y++) {
 		const u8 *s = csrc + (scale ? y * (h / 2) / (dh / 2) : y) * bpl;
@@ -311,41 +419,61 @@ static void tile_nv12(struct vplane *vp, void *dst, const u8 *src)
 			}
 			s = line;
 		}
-		put_row(dst + VP_LUMA, 16, 1024, oy / 2 + y, ox, s, dw);
+		put_row(dst + mode_luma(vp->mode), pw, 16, 1024, oy / 2 + y, ox, s, dw);
 	}
 }
 
 /* Where the picture goes: as it is if it fits, else scaled down to fit (aspect kept). */
 static void place_picture(struct vplane *vp)
 {
-	u32 w = vp->fmt.width, h = vp->fmt.height, x;
+	u32 w = vp->fmt.width, h = vp->fmt.height, mw = vp->mode->w, mh = vp->mode->h, x;
 
 	vp->dw = w;
 	vp->dh = h;
-	if (w > VP_W || h > VP_H) {
-		if ((u64)w * VP_H > (u64)h * VP_W) {
-			vp->dw = VP_W;
-			vp->dh = min_t(u32, VP_H, ALIGN(DIV_ROUND_CLOSEST(h * VP_W, w), 2));
+	if (w > mw || h > mh) {
+		if ((u64)w * mh > (u64)h * mw) {
+			vp->dw = mw;
+			vp->dh = min_t(u32, mh, ALIGN(DIV_ROUND_CLOSEST(h * mw, w), 2));
 		} else {
-			vp->dh = VP_H;
-			vp->dw = min_t(u32, VP_W, ALIGN(DIV_ROUND_CLOSEST(w * VP_H, h), 2));
+			vp->dh = mh;
+			vp->dw = min_t(u32, mw, ALIGN(DIV_ROUND_CLOSEST(w * mh, h), 2));
 		}
 	}
 	for (x = 0; x < vp->dw; x++)
 		vp->xmap[x] = x * w / vp->dw;
-	vp->ox = ((VP_W - vp->dw) / 2) & ~63u;
-	vp->oy = ((VP_H - vp->dh) / 2) & ~1u;
+	vp->ox = ((mw - vp->dw) / 2) & ~63u;
+	vp->oy = ((mh - vp->dh) / 2) & ~1u;
 }
 
 /* ---- flips ---- */
+
+/* Give a queue buffer back, and the decoder frame it showed (NV12 direct). Any context. */
+static void buf_done(struct vplane_buf *buf, enum vb2_buffer_state st)
+{
+	struct mt5398_vdec_frame *f = buf->frame;
+
+	buf->frame = NULL;
+	vb2_buffer_done(&buf->vb.vb2_buf, st);
+	mt5398_vdec_frame_put(f);
+}
 
 /* Under slock: give a slot back (NV12: the scanout buffer is free again). */
 static void slot_release(struct vplane *vp, struct vplane_slot *s, enum vb2_buffer_state st)
 {
 	if (s->buf)
-		vb2_buffer_done(&s->buf->vb.vb2_buf, st);
+		buf_done(s->buf, st);
 	s->buf = NULL;
 	s->scan = -1;
+}
+
+/* what B2R reads for a slot */
+static dma_addr_t slot_dma(struct vplane *vp, const struct vplane_slot *s)
+{
+	if (!s->buf)
+		return vp->scan[s->scan].dma;
+	if (s->buf->frame)
+		return s->buf->tiled;
+	return vb2_dma_contig_plane_dma_addr(&s->buf->vb.vb2_buf, 0);
 }
 
 static bool slot_empty(const struct vplane_slot *s)
@@ -365,12 +493,18 @@ static int scan_free(struct vplane *vp)
 	return -1;
 }
 
+static void tile_kick(struct vplane *vp)
+{
+	queue_work(vp->tile_wq, &vp->tile_work);
+}
+
 static void tile_work(struct work_struct *w)
 {
 	struct vplane *vp = container_of(w, struct vplane, tile_work);
 	struct vplane_buf *buf;
 	unsigned long flags;
 	ktime_t t0;
+	u64 tq;
 	int i;
 
 	for (;;) {
@@ -378,6 +512,8 @@ static void tile_work(struct work_struct *w)
 		buf = list_first_entry_or_null(&vp->queued, struct vplane_buf, list);
 		i = buf && vp->running ? scan_free(vp) : -1;
 		if (i < 0) {
+			if (buf && vp->running)
+				vp->n_nofree++;		/* waits for the next flip's kick */
 			spin_unlock_irqrestore(&vp->slock, flags);
 			return;
 		}
@@ -386,15 +522,21 @@ static void tile_work(struct work_struct *w)
 		spin_unlock_irqrestore(&vp->slock, flags);
 
 		t0 = ktime_get();
-		tile_nv12(vp, vp->scan[i].va, vb2_plane_vaddr(&buf->vb.vb2_buf, 0));
-		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+		tile_nv12(vp, vp->scan[i].va, vb2_plane_vaddr(&buf->vb.vb2_buf, 0), buf->chroma_h);
+		t0 = ktime_sub(ktime_get(), t0);
+		tq = buf->t_queued;
+		buf_done(buf, VB2_BUF_STATE_DONE);
 
 		spin_lock_irqsave(&vp->slock, flags);
 		vp->scan_busy &= ~BIT(i);
-		vp->tile_ns += ktime_to_ns(ktime_sub(ktime_get(), t0));
+		vp->scan_t[i] = tq;
+		vp->tile_ns += ktime_to_ns(t0);
+		vp->tile_max_ns = max_t(u64, vp->tile_max_ns, ktime_to_ns(t0));
 		vp->n_tiled++;
-		if (vp->pending.scan >= 0)
+		if (!slot_empty(&vp->pending)) {
 			vp->n_drop++;		/* never shown: the newer frame wins */
+			slot_release(vp, &vp->pending, VB2_BUF_STATE_DONE);
+		}
 		vp->pending.scan = i;
 		spin_unlock_irqrestore(&vp->slock, flags);
 	}
@@ -425,11 +567,15 @@ static irqreturn_t vplane_irq(int irq, void *data)
 				list_del(&next.buf->list);
 		} else {
 			next = vp->pending;
+			vp->pending.buf = NULL;
 			vp->pending.scan = -1;
 		}
 		if (!slot_empty(&next)) {
-			b2r_show(vp, next.buf ? vb2_dma_contig_plane_dma_addr(&next.buf->vb.vb2_buf, 0)
-					      : vp->scan[next.scan].dma);
+			u64 lat = ktime_get_ns() - (next.buf ? next.buf->t_queued : vp->scan_t[next.scan]);
+
+			vp->lat_ns += lat;
+			vp->lat_max_ns = max(vp->lat_max_ns, lat);
+			b2r_show(vp, slot_dma(vp, &next));
 			vp->prev = vp->shown;
 			vp->shown = next;
 			vp->n_flip++;
@@ -438,7 +584,7 @@ static irqreturn_t vplane_irq(int irq, void *data)
 	}
 	spin_unlock(&vp->slock);
 	if (more)
-		queue_work(system_highpri_wq, &vp->tile_work);	/* a scanout buffer may be free */
+		tile_kick(vp);		/* a scanout buffer may be free */
 	return IRQ_HANDLED;
 }
 
@@ -471,16 +617,64 @@ static int vp_buf_prepare(struct vb2_buffer *vb)
 	return 0;
 }
 
+/*
+ * NV12 from mt5398-vdec (a DMABUF of its CAPTURE queue): the decoder's padded height for the
+ * chroma, and, if its tiled picture is exactly the mode's size, that picture to scan out.
+ */
+static void find_vdec_frame(struct vplane *vp, struct vplane_buf *buf)
+{
+	struct vb2_buffer *vb = &buf->vb.vb2_buf;
+	const struct vp_mode *m = vp->mode;
+	struct mt5398_vdec_frame_info fi;
+	struct mt5398_vdec_frame *f;
+
+	if (vb->memory != VB2_MEMORY_DMABUF)
+		return;
+	f = mt5398_vdec_frame_get(vb->planes[0].dbuf, &fi);
+	if (!f)
+		return;
+	if (fi.height >= vp->fmt.height)
+		buf->chroma_h = fi.height;
+	if (direct && fi.width == m->w && fi.stride == m->w && vp->fmt.width == m->w &&
+	    ALIGN(fi.height, 32) == ALIGN(m->h, 32) && vp->fmt.height == m->h) {
+		buf->frame = f;
+		buf->tiled = fi.luma;
+		mt5398_vdec_frame_scanout(f);
+	} else {
+		mt5398_vdec_frame_put(f);
+	}
+}
+
 static void vp_buf_queue(struct vb2_buffer *vb)
 {
 	struct vplane *vp = vb2_get_drv_priv(vb->vb2_queue);
+	struct vplane_buf *buf = to_vbuf(vb);
 	unsigned long flags;
 
+	buf->t_queued = ktime_get_ns();
+	buf->chroma_h = vp->fmt.height;
+	buf->frame = NULL;
+	if (!native_fmt(vp))
+		find_vdec_frame(vp, buf);
+
 	spin_lock_irqsave(&vp->slock, flags);
-	list_add_tail(&to_vbuf(vb)->list, &vp->queued);
+	vp->n_queued++;
+	if (buf->frame) {
+		/* nothing to tile: next at the vsync, the newer frame wins */
+		if (!slot_empty(&vp->pending)) {
+			vp->n_drop++;
+			slot_release(vp, &vp->pending, VB2_BUF_STATE_DONE);
+		}
+		vp->pending.buf = buf;
+		vp->pending.scan = -1;
+		vp->n_direct++;
+		spin_unlock_irqrestore(&vp->slock, flags);
+		return;
+	}
+	list_add_tail(&buf->list, &vp->queued);
 	spin_unlock_irqrestore(&vp->slock, flags);
 	if (!native_fmt(vp))
-		queue_work(system_highpri_wq, &vp->tile_work);
+		tile_kick(vp);
 }
 
 static int vp_start_streaming(struct vb2_queue *q, unsigned int count)
@@ -490,12 +684,12 @@ static int vp_start_streaming(struct vb2_queue *q, unsigned int count)
 	int i;
 
 	for (i = 0; i < NSCAN; i++)
-		fill_black(vp->scan[i].va);
+		fill_black(vp, vp->scan[i].va);
 	place_picture(vp);
-	if (!vp->hw_ready) {
+	/* fixed while streaming: the work item must not run on two workqueues at once */
+	vp->tile_wq = tile_unbound ? vp->wq : system_highpri_wq;
+	if (vp->hw_mode != vp->mode)
 		vplane_hw_setup(vp, vp->scan[0].dma);
-		vp->hw_ready = true;
-	}
 
 	spin_lock_irqsave(&vp->slock, flags);
 	vp->pending.scan = vp->prev.scan = -1;
@@ -507,7 +701,7 @@ static int vp_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (hide_osd)
 		mt5398_osd_video_fullscreen(true);
 	if (!native_fmt(vp))
-		queue_work(system_highpri_wq, &vp->tile_work);
+		tile_kick(vp);
 	return 0;
 }
 
@@ -525,7 +719,7 @@ static void vp_stop_streaming(struct vb2_queue *q)
 	cancel_work_sync(&vp->tile_work);
 
 	/* black on screen before any buffer goes back; B2R keeps running */
-	fill_black(vp->scan[0].va);
+	fill_black(vp, vp->scan[0].va);
 	b2r_show(vp, vp->scan[0].dma);
 	msleep(70);			/* two vsyncs at 30 Hz */
 
@@ -535,7 +729,7 @@ static void vp_stop_streaming(struct vb2_queue *q)
 	slot_release(vp, &vp->prev, VB2_BUF_STATE_ERROR);
 	list_for_each_entry_safe(buf, tmp, &vp->queued, list) {
 		list_del(&buf->list);
-		vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+		buf_done(buf, VB2_BUF_STATE_ERROR);
 	}
 	spin_unlock_irqrestore(&vp->slock, flags);
 }
@@ -563,10 +757,12 @@ static void fill_fmt(struct v4l2_pix_format_mplane *f, u32 fourcc, u32 w, u32 h)
 		f->colorspace = V4L2_COLORSPACE_REC709;
 	memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
 	if (fourcc == V4L2_PIX_FMT_MT5398_TILED) {
-		f->width = VP_W;
-		f->height = VP_H;
-		f->plane_fmt[0].bytesperline = VP_W;
-		f->plane_fmt[0].sizeimage = VP_SIZE;
+		const struct vp_mode *m = pick_mode(w, h);
+
+		f->width = m->w;
+		f->height = m->h;
+		f->plane_fmt[0].bytesperline = m->w;
+		f->plane_fmt[0].sizeimage = mode_luma(m) * 3 / 2;
 	} else {
 		f->width = clamp_t(u32, ALIGN(w, 2), 64, NV12_MAX_W);
 		f->height = clamp_t(u32, ALIGN(h, 2), 64, NV12_MAX_H);
@@ -621,6 +817,7 @@ static int vp_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		return -EBUSY;
 	vp_try_fmt(file, priv, f);
 	vp->fmt = f->fmt.pix_mp;
+	vp->mode = pick_mode(vp->fmt.width, vp->fmt.height);
 	/* NV12 is read by the CPU (cached vmalloc, DMABUFs vmapped), MT64 by B2R */
 	vp->queue.mem_ops = native_fmt(vp) ? &vb2_dma_contig_memops : &vb2_vmalloc_memops;
 	return 0;
@@ -628,14 +825,16 @@ static int vp_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 
 static int vp_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
-	if (fs->index)
-		return -EINVAL;
 	if (fs->pixel_format == V4L2_PIX_FMT_MT5398_TILED) {
+		if (fs->index >= (allow_1080p ? ARRAY_SIZE(vp_modes) : 1))
+			return -EINVAL;
 		fs->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-		fs->discrete.width = VP_W;
-		fs->discrete.height = VP_H;
+		fs->discrete.width = vp_modes[fs->index].w;
+		fs->discrete.height = vp_modes[fs->index].h;
 		return 0;
 	}
+	if (fs->index)
+		return -EINVAL;
 	if (fs->pixel_format != V4L2_PIX_FMT_NV12)
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
@@ -704,7 +903,7 @@ static int stats_show(struct seq_file *m, void *unused)
 {
 	struct vplane *vp = m->private;
 	unsigned long flags;
-	u64 irq, flip, drop, tiled, ns;
+	u64 irq, flip, drop, tiled, queued, nofree, direct_n, ns, max_ns, lat, lat_max;
 	int i;
 
 	spin_lock_irqsave(&vp->slock, flags);
@@ -712,10 +911,21 @@ static int stats_show(struct seq_file *m, void *unused)
 	flip = vp->n_flip;
 	drop = vp->n_drop;
 	tiled = vp->n_tiled;
+	queued = vp->n_queued;
+	nofree = vp->n_nofree;
+	direct_n = vp->n_direct;
 	ns = vp->tile_ns;
+	max_ns = vp->tile_max_ns;
+	lat = vp->lat_ns;
+	lat_max = vp->lat_max_ns;
 	spin_unlock_irqrestore(&vp->slock, flags);
 	seq_printf(m, "vsyncs %llu flips %llu tiled %llu dropped %llu tile-us-avg %llu\n",
 		   irq, flip, tiled, drop, tiled ? div64_u64(ns, tiled * 1000) : 0);
+	/* queued - tiled - dropped... = backlog; lat = buf_queue to the flip showing it */
+	seq_printf(m, "queued %llu nofree %llu tile-us-max %llu lat-us-avg %llu lat-us-max %llu "
+		   "unbound %d direct %llu\n", queued, nofree, div_u64(max_ns, 1000),
+		   flip ? div64_u64(lat, flip * 1000) : 0, div_u64(lat_max, 1000),
+		   vp->tile_wq == vp->wq, direct_n);
 	seq_puts(m, "scanout");
 	for (i = 0; i < NSCAN; i++)
 		seq_printf(m, " %pad", &vp->scan[i].dma);
@@ -723,15 +933,47 @@ static int stats_show(struct seq_file *m, void *unused)
 	if (!b2r_clocked(vp))
 		seq_puts(m, "b2r clock off\n");
 	else
-		seq_printf(m, "b2r y %08x c %08x status %08x enable %08x, path %s\n",
+		seq_printf(m, "b2r y %08x c %08x status %08x enable %08x, path set up for %s\n",
 			   readl(vp->b2r + B2R_Y), readl(vp->b2r + B2R_C),
 			   readl(vp->b2r + B2R_STATUS), readl(vp->b2r + B2R_ENABLE),
-			   vp->hw_ready ? "set up" : "as left by LG");
+			   vp->hw_mode ? vp->hw_mode->name : "as left by LG");
 	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(stats);
+
+static int stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, stats_show, inode->i_private);
+}
+
+/* any write zeroes the counters ("echo 0 > stats") */
+static ssize_t stats_write(struct file *file, const char __user *ubuf, size_t len, loff_t *pos)
+{
+	struct vplane *vp = ((struct seq_file *)file->private_data)->private;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vp->slock, flags);
+	vp->n_irq = vp->n_flip = vp->n_drop = vp->n_tiled = vp->n_queued = vp->n_nofree = 0;
+	vp->n_direct = 0;
+	vp->tile_ns = vp->tile_max_ns = vp->lat_ns = vp->lat_max_ns = 0;
+	spin_unlock_irqrestore(&vp->slock, flags);
+	return len;
+}
+
+static const struct file_operations stats_fops = {
+	.owner = THIS_MODULE,
+	.open = stats_open,
+	.read = seq_read,
+	.write = stats_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
 
 /* ---- probe ---- */
+
+static void vplane_destroy_wq(void *wq)
+{
+	destroy_workqueue(wq);
+}
 
 /* devm, so it runs after the dmam scanout buffers are freed */
 static void vplane_release_mem(void *dev)
@@ -742,6 +984,7 @@ static void vplane_release_mem(void *dev)
 static int vplane_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct vp_mode *m;
 	struct video_device *vdev;
 	struct vplane *vp;
 	struct resource *res;
@@ -756,6 +999,13 @@ static int vplane_probe(struct platform_device *pdev)
 	spin_lock_init(&vp->slock);
 	INIT_LIST_HEAD(&vp->queued);
 	INIT_WORK(&vp->tile_work, tile_work);
+	vp->wq = alloc_workqueue(DRV_NAME, WQ_UNBOUND | WQ_HIGHPRI, 1);
+	vp->tile_wq = system_highpri_wq;
+	if (!vp->wq)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, vplane_destroy_wq, vp->wq);
+	if (ret)
+		return ret;
 	vp->pending.scan = vp->shown.scan = vp->prev.scan = -1;
 
 	vp->b2r = devm_platform_ioremap_resource_byname(pdev, "b2r");
@@ -772,10 +1022,11 @@ static int vplane_probe(struct platform_device *pdev)
 		if (!vp->win[i].va)
 			return -ENOMEM;
 	}
-	for (i = 0; i < ARRAY_SIZE(vplane_path_720p); i++)
-		if (!path_reg(vp, vplane_path_720p[i][0]))
-			return dev_err_probe(dev, -EINVAL, "path word %08x outside the DT's regs\n",
-					     vplane_path_720p[i][0]);
+	for (m = vp_modes; m < vp_modes + ARRAY_SIZE(vp_modes); m++)
+		for (i = 0; i < m->n_path; i++)
+			if (!path_reg(vp, m->path[i][0]))
+				return dev_err_probe(dev, -EINVAL, "%s path word %08x outside the DT's regs\n",
+						     m->name, m->path[i][0]);
 	if (!path_reg(vp, PDS_IMPORT) || !path_reg(vp, REGEN_IMPORT) || !path_reg(vp, DI_SETRES) ||
 	    !path_reg(vp, SCALER_IMPORT) || vp->win[W_CKGEN].size < 0x398)
 		return dev_err_probe(dev, -EINVAL, "trigger or clock words outside the DT's regs\n");
@@ -790,7 +1041,7 @@ static int vplane_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	for (i = 0; i < NSCAN; i++) {
-		vp->scan[i].va = dmam_alloc_attrs(dev, VP_SIZE, &vp->scan[i].dma, GFP_KERNEL,
+		vp->scan[i].va = dmam_alloc_attrs(dev, VP_MAX_SIZE, &vp->scan[i].dma, GFP_KERNEL,
 						  DMA_ATTR_WRITE_COMBINE);
 		if (!vp->scan[i].va)
 			return -ENOMEM;
@@ -803,9 +1054,11 @@ static int vplane_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	fill_fmt(&vp->fmt, V4L2_PIX_FMT_NV12, VP_W, VP_H);
+	fill_fmt(&vp->fmt, V4L2_PIX_FMT_NV12, 1280, 720);
+	vp->mode = MODE_720P;
 	vp->queue.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-	vp->queue.io_modes = VB2_MMAP | VB2_DMABUF;
+	/* USERPTR: NV12 straight from a software decoder's memory (vmalloc ops pin and map it) */
+	vp->queue.io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF;
 	vp->queue.drv_priv = vp;
 	vp->queue.buf_struct_size = sizeof(struct vplane_buf);
 	vp->queue.ops = &vp_qops;
@@ -817,10 +1070,22 @@ static int vplane_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = v4l2_device_register(dev, &vp->v4l2);
-	if (ret)
+	/* min_buffers: see above */
+	v4l2_ctrl_handler_init(&vp->hdl, 1);
+	v4l2_ctrl_new_std(&vp->hdl, NULL, V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1,
+			  clamp(min_buffers, 1u, 32u));
+	if (vp->hdl.error) {
+		ret = vp->hdl.error;
+		v4l2_ctrl_handler_free(&vp->hdl);
 		return ret;
+	}
+	ret = v4l2_device_register(dev, &vp->v4l2);
+	if (ret) {
+		v4l2_ctrl_handler_free(&vp->hdl);
+		return ret;
+	}
 	vdev = &vp->vdev;
+	vdev->ctrl_handler = &vp->hdl;
 	strscpy(vdev->name, DRV_NAME, sizeof(vdev->name));
 	vdev->fops = &vp_fops;
 	vdev->ioctl_ops = &vp_ioctl_ops;
@@ -834,12 +1099,13 @@ static int vplane_probe(struct platform_device *pdev)
 	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
 	if (ret) {
 		v4l2_device_unregister(&vp->v4l2);
+		v4l2_ctrl_handler_free(&vp->hdl);
 		return ret;
 	}
 
 	platform_set_drvdata(pdev, vp);
 	vp->dbg = debugfs_create_dir(DRV_NAME, NULL);
-	debugfs_create_file("stats", 0444, vp->dbg, vp, &stats_fops);
+	debugfs_create_file("stats", 0644, vp->dbg, vp, &stats_fops);
 	dev_info(dev, "%s, B2R clock %s\n", video_device_node_name(vdev),
 		 b2r_clocked(vp) ? "on (LG played a video before the jump)" : "off");
 	return 0;
@@ -852,8 +1118,9 @@ static void vplane_remove(struct platform_device *pdev)
 	debugfs_remove_recursive(vp->dbg);
 	video_unregister_device(&vp->vdev);
 	v4l2_device_unregister(&vp->v4l2);
+	v4l2_ctrl_handler_free(&vp->hdl);
 	/* B2R would keep reading the scanout buffers, which go with the device */
-	if (vp->hw_ready)
+	if (vp->hw_mode)
 		writel(0, vp->b2r + B2R_ENABLE);
 }
 
