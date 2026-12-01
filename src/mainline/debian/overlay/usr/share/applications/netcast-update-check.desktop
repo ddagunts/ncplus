@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Check for Updates
+Comment=Is a newer ncplus release out? Asks GitHub, changes nothing
+Exec=netcast-update-check --wait
+Icon=system-software-update
+Terminal=true
+Categories=System;

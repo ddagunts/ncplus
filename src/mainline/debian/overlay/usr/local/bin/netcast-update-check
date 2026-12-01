@@ -1,0 +1,50 @@
+#!/bin/sh
+# netcast-update-check [--wait]: is a newer ncplus release out?
+# Compares netcast/VERSION on the stick with the latest release on GitHub. Contacts GitHub
+# only when run, and changes nothing: updating is still delete netcast/ + extract the zip.
+# --wait (the menu entry): ask before closing, offer to open the download page.
+REPO=ddagunts/ncplus
+PAGE=https://github.com/$REPO/releases/latest
+
+have=$(cat /mnt/stick/netcast/VERSION 2>/dev/null | tr -d '\r\n')
+[ -n "$have" ] || have=unknown
+echo "Installed:      $have"
+
+latest=$(wget -q -T 15 -O - "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null |
+	grep -o '"tag_name": *"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
+
+newer=no
+if [ -z "$latest" ]; then
+	echo "Couldn't reach GitHub: is the TV online (with DNS)?"
+else
+	echo "Latest release: $latest"
+	base=${have%%-*}	# v1.4.0-3-gabc1234-dirty -> v1.4.0
+	if [ "$have" = "$latest" ]; then
+		echo "Up to date."
+	elif [ "$have" = unknown ]; then
+		echo "Can't tell which version is installed (no netcast/VERSION on the stick)."
+	elif [ "$(printf '%s\n%s\n' "$base" "$latest" | sort -V | tail -n 1)" = "$base" ]; then
+		if [ "$base" = "$have" ]; then
+			echo "Up to date."
+		else
+			echo "Up to date (a development build, newer than the latest release)."
+		fi
+	else
+		newer=yes
+		echo "A new version is out: $PAGE"
+		echo "To update: delete the netcast folder on the stick and extract the new zip."
+	fi
+fi
+
+if [ "${1:-}" = --wait ]; then
+	echo
+	if [ $newer = yes ]; then
+		printf 'Open the download page? [y/N] '
+		read -r a
+		case "$a" in [yY]*) setsid xdg-open "$PAGE" >/dev/null 2>&1 & sleep 1 ;; esac
+	else
+		printf 'Press Enter to close. '
+		read -r a
+	fi
+fi
+[ -n "$latest" ]

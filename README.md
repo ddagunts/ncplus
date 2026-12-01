@@ -99,6 +99,10 @@ You need:
 
 ### Updating
 
+To see whether a new version is out, open **Applications > System > Check for Updates** (or run
+`netcast-update-check`). It compares `netcast/VERSION` on the stick with the latest release on GitHub. It
+contacts GitHub only when you run it, and it doesn't download or change anything.
+
 Delete the `netcast` folder and extract the new zip. Your `authorized_keys`, `wifi.conf`, `rc.local`, the
 TV's SSH host keys (`ssh_host_keys`) and Bluetooth pairings (`bluetooth.tar`) are outside that folder, so they
 stay as they are. The new
