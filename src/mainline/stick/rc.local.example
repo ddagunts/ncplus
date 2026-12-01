@@ -35,6 +35,15 @@ bt_connected() {
 }
 
 
+# ---- Time zone ----------------------------------------------------------------------------
+# Debian starts on UTC. The zone is kept in debian.img, so after the first boot it is already
+# set when the desktop starts; setting it here brings it back after an update. List the
+# names with: timedatectl list-timezones
+# The TV has no clock that runs while it is off: the time is right only once it reaches an
+# NTP server on the network (systemd-timesyncd).
+#timedatectl set-timezone America/New_York
+
+
 # ---- Mount filesystems --------------------------------------------------------------------
 # A USB disk by its label (FAT32 or ext4; the kernel has no exFAT or NTFS). See the labels
 # with: lsblk -f
@@ -68,7 +77,8 @@ bt_connected() {
 # ---- Connect a Bluetooth keyboard by its address (needs a USB Bluetooth dongle) -------------
 # The first time, put the keyboard in pairing mode before Debian boots (or before
 # "sudo systemctl restart netcast-rclocal"): this finds it and pairs it. The pairing is kept
-# in debian.img, so after that it only connects it, retrying for 2 minutes in case the
+# (in bluetooth.tar on the stick too, so updates keep it), so after that it only connects it,
+# retrying for 2 minutes in case the
 # keyboard is still asleep. If the keyboard asks for a code, pair it once from the Bluetooth
 # icon in the panel instead. Find the address with "bluetoothctl devices" (once paired) or
 # "bluetoothctl --timeout 20 scan on" (in pairing mode).

@@ -56,6 +56,12 @@ fwget rtw88/rtw8822b_fw.bin a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9
 	"https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw88/rtw8822b_fw.bin?h=$LINUX_FW_TAG"
 fwget LICENCE.rtlwifi_firmware.txt a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e \
 	"https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENCE.rtlwifi_firmware.txt?h=$LINUX_FW_TAG"
+# brcmfmac BCM43236 (the TV's own 043e:3005 module): Broadcom's redistributable licence.
+mkdir -p "$FW/brcm"
+fwget brcm/brcmfmac43236b.bin 2138a2edca76a1f808250fd89381b30529938e04b2a9befa138afda71a9c96e4 \
+	"https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/brcm/brcmfmac43236b.bin?h=$LINUX_FW_TAG"
+fwget LICENCE.broadcom_bcm43xx b16056fc91b82a0e3e8de8f86c2dac98201aa9dc3cbd33e8d38f1b087fcec30d \
+	"https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENCE.broadcom_bcm43xx?h=$LINUX_FW_TAG"
 fwget "$REGDB.tar.xz" b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d \
 	"https://cdn.kernel.org/pub/software/network/wireless-regdb/$REGDB.tar.xz"
 if [ ! -f "$FW/regulatory.db.p7s" ] || [ "$FW/$REGDB.tar.xz" -nt "$FW/regulatory.db.p7s" ]; then
@@ -131,9 +137,11 @@ rm -rf "$OUT/modules"
 "${MK[@]}" INSTALL_MOD_PATH="$OUT/modules" INSTALL_MOD_STRIP=1 DEPMOD=/sbin/depmod modules_install >/dev/null
 rm -f "$OUT"/modules/lib/modules/*/build
 # their firmware: out/firmware/ -> the image's /usr/lib/firmware (build-debian.sh)
-rm -rf "$OUT/firmware" && mkdir -p "$OUT/firmware/rtw88"
+rm -rf "$OUT/firmware" && mkdir -p "$OUT/firmware/rtw88" "$OUT/firmware/brcm"
 cp "$FW/rtw88/rtw8822b_fw.bin" "$OUT/firmware/rtw88/"
 cp "$FW/LICENCE.rtlwifi_firmware.txt" "$OUT/firmware/"
+cp "$FW/brcm/brcmfmac43236b.bin" "$OUT/firmware/brcm/"
+cp "$FW/LICENCE.broadcom_bcm43xx" "$OUT/firmware/"
 
 "$KB/scripts/dtc/dtc" -I dts -O dtb -W no-unit_address_vs_reg \
 	-o "$OUT/mt5398-lg-netcast.dtb" "$MS/mt5398-lg-netcast.dts"

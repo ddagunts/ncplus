@@ -26,10 +26,10 @@ You need a root shell on the TV (telnet, see [openlgtv](https://github.com/openl
    go there.
 3. At the root of the stick, next to the `netcast` folder, copy the example files and edit the copies. All
    are optional:
-   - `wifi.conf.example` to `wifi.conf`: network name and passphrase, for an AR9170 or RTL8822BU USB adapter ([Wi-Fi](#wi-fi))
+   - `wifi.conf.example` to `wifi.conf`: network name and passphrase, for the built-in Wi-Fi or a USB adapter ([Wi-Fi](#wi-fi))
    - `authorized_keys.example` to `authorized_keys`: your public SSH key ([SSH](#ssh))
-   - `rc.local.example` to `rc.local`: commands to run at every boot, such as mounts, the volume or a
-     Bluetooth keyboard ([Boot script](#boot-script-rclocal))
+   - `rc.local.example` to `rc.local`: commands to run at every boot, such as the time zone, mounts, the
+     volume or a Bluetooth keyboard ([Boot script](#boot-script-rclocal))
 
    ```sh
    cd /media/you/STICK                          # the root of the stick
@@ -59,7 +59,7 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | Display | 1920x1080, KMS driver with tear-free page flips |
 | Sound | TV speakers, 48 kHz stereo, through ALSA and PipeWire |
 | USB | all four ports |
-| Network | USB Ethernet. AR9170 and RTL8822BU USB Wi-Fi |
+| Network | USB Ethernet. The built-in Wi-Fi, and AR9170 and RTL8822BU USB Wi-Fi |
 | Bluetooth | with a USB dongle. An LE keyboard works |
 | GPU | OpenGL ES 2, off-screen and full screen. The desktop is drawn by the CPU |
 | Desktop | Xfce on Xorg, Firefox ESR, VLC, compressed swap |
@@ -69,7 +69,7 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | LG remote | an ordinary input device (LG's own remotes only). Power shuts Debian down and puts the TV in standby. Three presses within 30 s force it off |
 | Reboot, watchdog | both return to LG's system. The kernel log survives in RAM |
 
-Not working: hardware decoding of codecs other than H.264, interlaced video, the tuner, the HDMI inputs and the built-in Wi-Fi
+Not working: hardware decoding of codecs other than H.264, interlaced video, the tuner and the HDMI inputs
 
 ## Getting started
 
@@ -140,12 +140,14 @@ to the desktop user.
 
 ### Wi-Fi
 
-This needs a USB adapter with one of these chips:
+The TV's built-in Wi-Fi works (a Broadcom BCM43236 module: 2.4 and 5 GHz, 802.11n). So do USB adapters
+with one of these chips:
 
 - Atheros AR9170 (2.4 GHz, 802.11n), for example a Netgear WN111v2
 - Realtek RTL8822BU (2.4 and 5 GHz, 802.11ac), for example a TP-Link Archer T4U v3
 
-The TV's built-in Wi-Fi has no Linux driver. At the root of the stick, copy
+Every Wi-Fi interface connects with the same settings, so with a USB adapter plugged in the TV joins
+twice, with two addresses. Unplug the adapter you don't need. At the root of the stick, copy
 [`wifi.conf.example`](src/mainline/stick/wifi.conf.example) to `wifi.conf` and fill in the copy:
 
 ```
@@ -160,7 +162,7 @@ country=US
 - For several networks or WPA-Enterprise, write a complete `wpa_supplicant.conf` in the file instead. A file
   with `network={` in it is used unchanged.
 
-Plug in the adapter and boot. The address comes by DHCP, and Ethernet is preferred when both are connected.
+Boot (with the adapter plugged in, if you use one). The address comes by DHCP, and Ethernet is preferred when both are connected.
 In Debian the file is `/mnt/stick/wifi.conf`. After editing it, replug the adapter or reboot.
 If it doesn't connect, check the log:
 
@@ -188,6 +190,7 @@ At the root of the stick, copy [`rc.local.example`](src/mainline/stick/rc.local.
 in place when you update, and you can edit it from any computer. The example has commented-out
 recipes. Remove the `#` in front of the lines you want and fill in your own names and addresses:
 
+- setting the time zone (Debian starts on UTC)
 - mounting a USB disk by its label (FAT32 or ext4), a Samba or Windows share, and an NFS export, once the
   network is up
 - setting the starting volume of the TV speakers, both on the card and in the desktop's PipeWire (which

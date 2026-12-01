@@ -897,8 +897,34 @@ Xfce idle, zram swap unused. Stick reads 11.8 MB/s (direct, 64 MB). Xorg: modese
 - Network: DHCP gives an address and gateway but no DNS. Outbound TCP to 1.1.1.1 fails (by design: this machine is kept offline). So no NTP,
   and the clock is months behind (April instead of November).
 - The internal Wi-Fi (043e:3005, Broadcom) is enumerated and has no driver or netdev. It re-enumerated
-  once at 47 s as "Remote Download Wireless Adapter" (firmware-download mode).
+  once at 47 s as "Remote Download Wireless Adapter" (firmware-download mode). Driver since 2026-11-30:
+  see "Built-in Wi-Fi on brcmfmac".
 - PipeWire has no rtkit, so no realtime priority.
+
+## Built-in Wi-Fi on brcmfmac (2026-11-30, works when loaded by hand; boot path not yet tested)
+
+- The module is a BCM43236 rev 3 behind Broadcom's USB download bootloader. `DL_GETVER` (vendor IN,
+  interface recipient, bRequest 5, 24 bytes) answers chip 43236 rev 3; ramsize/boardtype read 0.
+  Interface ff/02/ff, EPs 0x81 int in, 0x82/0x83 bulk in, 0x04 bulk out: exactly what brcmfmac's USB probe wants.
+- At boot it still runs LG's firmware ("BCMUSB 802.11 Wireless Adapter", serial 40252). At ~47 s it
+  resets into the bootloader ("Remote Download Wireless Adapter", serial 000000000001).
+- Mainline knows LG's 043e:3101 (a 43242) but not 3005: patch 0010 adds the ID. Config `BRCMFMAC=m`
+  + `BRCMFMAC_USB`; firmware brcm/brcmfmac43236b.bin (linux-firmware, 5.90.188.22, 2011, older than
+  LG's 6.30.100.15) goes to Debian's /usr/lib/firmware.
+- Test on Debian (modules bind-mounted from /tmp, `firmware_class.path`): download + start in 0.5 s,
+  netdev `wlx<mac>` (the MAC stock uses), scan sees 36 BSSes on 2.4 and 5 GHz, associates on 5 GHz
+  ch 161 HT40 (tx 300 / rx 162 Mbit/s), DHCP gives the address stock gets. Over SSH
+  (aes128-ctr, 32 MB): 37 Mbit/s into the TV, 27 Mbit/s out. No musb or brcmfmac errors. "no
+  clm_blob" is normal for this chip.
+- The gateway couldn't reach that address until the TV ARPed it from that interface (as under stock, see
+  "Wi-Fi drops"). But during the test no broadcast ARP reached the Realtek dongle either, so in this
+  network it isn't specific to the Broadcom. This firmware did pass at least one group frame (an IPv6
+  multicast), whereas LG's never did.
+- With two Wi-Fi interfaces on one subnet (both get `netcast-wifi@` from the same wifi.conf, equal
+  metric 2048), ARP flux moves all traffic onto one of them. No policy routing: `IP_MULTIPLE_TABLES` is off.
+- `systemctl mask --runtime netcast-wifi@.service` doesn't stop the udev start: the unit in /etc wins over /run.
+- Not yet tested: a boot with the module in the image (udev loads brcmfmac while LG's firmware is still
+  running; brcmfmac then sees a post-boot ID or waits for the 47 s reset).
 
 ## musb: wrong first packet of PIO scatter-gather writes (2026-11-24, fixed, booted on the TV)
 

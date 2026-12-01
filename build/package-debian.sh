@@ -109,6 +109,10 @@ mainline/debian.img
                  debian-packages.txt) and this project's configuration
                  (src/mainline/debian/overlay/, and panel-volume.sh beside it, which adds the volume
                  control to /etc/xdg/xfce4/panel/default.xml); built by third_party/build-debian.sh.
+                 Its /usr/lib/firmware adds, from linux-firmware 20251111, for Wi-Fi drivers built
+                 as modules: rtw88/rtw8822b_fw.bin (Realtek; LICENCE.rtlwifi_firmware.txt beside
+                 it) and brcm/brcmfmac43236b.bin 5.90.188.22 (Broadcom, the TV's built-in Wi-Fi;
+                 LICENCE.broadcom_bcm43xx beside it), redistributable, not open source.
 mainline/pvr/pvrsrvkm.ko
                  The PowerVR SGX services kernel module: Imagination Technologies' DDK 1.9 as
                  released by Texas Instruments (git.ti.com/graphics/omap5-sgx-ddk-linux, tag
@@ -144,9 +148,9 @@ Before you start
     can leave the TV permanently unbootable, and fire.sh refuses to boot. Don't bypass it.
     If your TV needs help passing the check, join #netcast on the openlgtv Discord.
   - For the network, a USB Ethernet adapter (ASIX AX88179/AX88772, Realtek RTL8152/8153,
-    SMSC95xx, CDC ECM/NCM) or a USB Wi-Fi adapter with an Atheros AR9170 chip (e.g. Netgear
-    WN111v2) or a Realtek RTL8822BU (e.g. TP-Link Archer T4U v3). The TV's built-in Wi-Fi has no
-    Linux driver. Debian takes an address
+    SMSC95xx, CDC ECM/NCM), or Wi-Fi: the TV's built-in Wi-Fi, or a USB adapter with an Atheros
+    AR9170 chip (e.g. Netgear WN111v2) or a Realtek RTL8822BU (e.g. TP-Link Archer T4U v3; with
+    one plugged in, both connect: unplug what you don't need). Debian takes an address
     by DHCP; with both plugged in, Ethernet is preferred.
   - A USB keyboard and mouse. The stick and the Ethernet adapter take two of the TV's USB ports,
     so the easy choice is a wireless keyboard + mouse set with one receiver.
@@ -159,8 +163,8 @@ Install
      copy, one per line. They log in as root and are copied to root's keys at every boot.
   3. For Wi-Fi: copy wifi.conf.example to wifi.conf and fill in the copy (network name,
      passphrase).
-  4. For commands to run at every boot (mounting disks and shares, the starting volume, a
-     Bluetooth keyboard): copy rc.local.example to rc.local and uncomment what you want.
+  4. For commands to run at every boot (the time zone, mounting disks and shares, the starting
+     volume, a Bluetooth keyboard): copy rc.local.example to rc.local and uncomment what you want.
      It runs as root; its output goes to rc.local.log beside it.
      The .example files themselves are never read.
 
@@ -214,8 +218,8 @@ What works
   choose otherwise: NETCAST_HZ=50 nohup sh ... fire.sh go ...
 
 Not working
-  GPU acceleration of the desktop (Xorg draws with the CPU), the TV's built-in Wi-Fi, TV tuner
-  and HDMI inputs, hardware decoding of codecs other than H.264, interlaced H.264.
+  GPU acceleration of the desktop (Xorg draws with the CPU), TV tuner and HDMI inputs,
+  hardware decoding of codecs other than H.264, interlaced H.264.
 
 GPU test (experimental, for developers)
   The TV's PowerVR SGX544 runs under Debian with LG's own OpenGL ES libraries, which fire.sh

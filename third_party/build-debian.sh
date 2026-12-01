@@ -51,7 +51,7 @@ PKGS=(
 	systemd-resolved systemd-timesyncd
 	openssh-server
 	iproute2 iputils-ping netbase ca-certificates
-	procps less nano e2fsprogs busybox
+	procps less nano vim e2fsprogs busybox
 	# the display tests on the mt5398_osd KMS driver (netcast-gfxtest.service)
 	libdrm-tests weston seatd fonts-dejavu-core
 	# Xfce desktop (no Recommends: mmdebstrap's default, so the useful ones are listed)
@@ -75,8 +75,8 @@ PKGS=(
 	# Bluetooth keyboards: the kernel's modules (bluetooth, btusb, hidp, uhid) go to
 	# /usr/lib/modules from build-mainline.sh's out/modules; blueman = pairing from the panel
 	bluez blueman
-	# USB Wi-Fi (carl9170: firmware in the kernel; rtw88 RTL8822BU: modules + firmware from
-	# build-mainline.sh's out/firmware): netcast-wifi@.service, iw for debugging
+	# Wi-Fi (carl9170: firmware in the kernel; rtw88 RTL8822BU and brcmfmac, the built-in
+	# BCM43236: modules + firmware from build-mainline.sh's out/firmware): netcast-wifi@.service, iw for debugging
 	wpasupplicant iw
 	# SGX544: LG's DDK 1.9 userspace is soft-float (armel), so the armel C runtime sits
 	# beside armhf (multiarch; /lib/ld-linux.so.3). netcast-pvr.service.

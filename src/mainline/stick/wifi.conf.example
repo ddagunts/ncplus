@@ -2,9 +2,9 @@
 # (the root of the stick, next to the "netcast" folder; no ".example" or ".txt" at the end)
 # and edit the copy. Unzipping a newer release leaves the copy alone.
 #
-# Wi-Fi for Debian, with a USB Wi-Fi adapter on an Atheros AR9170 chip (e.g. the Netgear
-# WN111v2) or a Realtek RTL8822BU (e.g. the TP-Link Archer T4U v3). The TV's built-in Wi-Fi
-# has no Linux driver.
+# Wi-Fi for Debian: the TV's built-in Wi-Fi, or a USB Wi-Fi adapter on an Atheros AR9170 chip
+# (e.g. the Netgear WN111v2) or a Realtek RTL8822BU (e.g. the TP-Link Archer T4U v3). Every
+# Wi-Fi interface uses this file, so with an adapter plugged in the TV connects twice.
 # Remove the "#" in front of the lines below and fill them in. The name and the passphrase
 # are taken exactly as written (spaces included, no quotes). No psk line = an open network.
 # A full wpa_supplicant.conf also works.
