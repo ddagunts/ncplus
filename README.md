@@ -140,8 +140,11 @@ to the desktop user.
 
 ### Wi-Fi
 
-The TV's built-in Wi-Fi works (a Broadcom BCM43236 module: 2.4 and 5 GHz, 802.11n). So do USB adapters
-with one of these chips:
+The TV's built-in Wi-Fi works (a Broadcom BCM43236 module: 2.4 and 5 GHz, 802.11n). After the TV was
+switched on, it connects about a minute after the jump: until then the module still runs LG's firmware,
+which resets itself about 47 s in. After `sudo reboot` it connects within seconds.
+
+USB adapters with one of these chips work too:
 
 - Atheros AR9170 (2.4 GHz, 802.11n), for example a Netgear WN111v2
 - Realtek RTL8822BU (2.4 and 5 GHz, 802.11ac), for example a TP-Link Archer T4U v3

@@ -923,8 +923,26 @@ Xfce idle, zram swap unused. Stick reads 11.8 MB/s (direct, 64 MB). Xorg: modese
 - With two Wi-Fi interfaces on one subnet (both get `netcast-wifi@` from the same wifi.conf, equal
   metric 2048), ARP flux moves all traffic onto one of them. No policy routing: `IP_MULTIPLE_TABLES` is off.
 - `systemctl mask --runtime netcast-wifi@.service` doesn't stop the udev start: the unit in /etc wins over /run.
-- Not yet tested: a boot with the module in the image (udev loads brcmfmac while LG's firmware is still
-  running; brcmfmac then sees a post-boot ID or waits for the 47 s reset).
+- At boot (1.4.0, 2026-12-01) the module is in one of two states, and 1.4.0 handled neither:
+  - After a power-on, LG's system has downloaded LG's firmware: 043e:3005 "BCMUSB 802.11 Wireless
+    Adapter". It answers `DL_GETVER` with the post-boot ID, and about 47 s into our boot it drops the chip
+    back into the bootloader (3005, "Remote Download Wireless Adapter").
+  - After `sudo reboot` the module keeps its power, and our firmware (5.90.188.22) runs on through LG's
+    whole boot: 043e:0bdc "BCMUSB 802.11 Wireless Adapter", and it never resets. brcmfmac knows 0bdc only
+    under Broadcom's vendor ID, so 1.4.0 loaded no driver at all.
+  - Neither firmware reboots on `DL_REBOOT` (it answers with its state and runs on) or on a USB port
+    reset. Short of a power cut, nothing from the host gets the chip back to the bootloader.
+- 1.4.0 hung for 180 s in the first case. With firmware running, `brcmf_usb_probe_cb()` attaches straight
+  from the probe, and `brcmf_attach()` requests `brcmfmac-wcc`. Under udev the probe runs inside
+  brcmfmac's own `module_init`, and that modprobe waits for brcmfmac to finish loading. Both hung until
+  udev killed the worker (180 s), and `network-online` and rc.local's `network_up` timed out. Wi-Fi only
+  came up because LG's firmware had reset the chip in the meantime.
+- Patch 0011 adds 043e:0bdc and attaches to running firmware from a work item. It declines 3005 with
+  "BCMUSB" (LG's firmware), so the chip's own reset brings the bootloader and our firmware gets
+  downloaded. Tried on the TV: after a power-on, declined at 22 s, reset at 48.6 s, DHCP at 57.9 s,
+  boot finished at 59.8 s. With 0bdc (udev load, as at boot): associated and DHCP within 3 s.
+- Unloading brcmfmac left the chip unconfigured once (`bConfigurationValue` empty, no interface).
+  Writing 1 to it brings the interface back.
 
 ## musb: wrong first packet of PIO scatter-gather writes (2026-11-24, fixed, booted on the TV)
 

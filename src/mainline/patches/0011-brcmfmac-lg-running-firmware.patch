@@ -1,0 +1,89 @@
+diff -ruN a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c	2026-12-01 11:02:17.177304607 -0500
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c	2026-12-01 11:02:39.877315249 -0500
+@@ -143,6 +143,7 @@
+ 	struct usb_device *usbdev;
+ 	struct device *dev;
+ 	struct completion dev_init_done;
++	struct work_struct attach_work;
+ 
+ 	int ctl_in_pipe, ctl_out_pipe;
+ 	struct urb *ctl_urb; /* URB for control endpoint */
+@@ -1214,6 +1215,47 @@
+ 	device_release_driver(dev);
+ }
+ 
++/*
++ * Attach to firmware that is already running. Not done in the probe itself:
++ * brcmf_attach() may request the vendor module (brcmfmac-wcc), and when the
++ * probe runs inside our own module_init that modprobe waits for brcmfmac to
++ * finish loading, so both hang until udev kills the worker after 180 s.
++ */
++static void brcmf_usb_attach_work(struct work_struct *work)
++{
++	struct brcmf_usbdev_info *devinfo =
++		container_of(work, struct brcmf_usbdev_info, attach_work);
++	struct device *dev = devinfo->dev;
++	int ret;
++
++	ret = brcmf_alloc(dev, devinfo->settings);
++	if (!ret)
++		ret = brcmf_attach(dev);
++	if (!ret) {
++		complete(&devinfo->dev_init_done);
++		return;
++	}
++	brcmf_err("attach to running firmware failed: %d\n", ret);
++	complete(&devinfo->dev_init_done);
++	device_release_driver(dev);
++}
++
++/*
++ * LG TV module (043e:3005) after a power-on: LG's system downloaded its own
++ * firmware, which keeps the bootloader's ID and drops the chip back into the
++ * download bootloader about 47 s into our boot. Wait for that and download
++ * ours. Our firmware still running after a reboot shows up as 043e:0bdc.
++ */
++static bool brcmf_usb_lg_fw_running(struct brcmf_usbdev_info *devinfo)
++{
++	struct usb_device *udev = devinfo->usbdev;
++
++	return le16_to_cpu(udev->descriptor.idVendor) == BRCM_USB_VENDOR_ID_LG &&
++	       le16_to_cpu(udev->descriptor.idProduct) == BRCM_USB_43236_LG_DEVICE_ID &&
++	       udev->product &&
++	       !strcmp(udev->product, "BCMUSB 802.11 Wireless Adapter");
++}
++
+ static struct brcmf_fw_request *
+ brcmf_usb_prepare_fw_request(struct brcmf_usbdev_info *devinfo)
+ {
+@@ -1277,14 +1319,14 @@
+ 	}
+ 
+ 	if (!brcmf_usb_dlneeded(devinfo)) {
+-		ret = brcmf_alloc(devinfo->dev, devinfo->settings);
+-		if (ret)
+-			goto fail;
+-		ret = brcmf_attach(devinfo->dev);
+-		if (ret)
++		if (brcmf_usb_lg_fw_running(devinfo)) {
++			brcmf_info("LG's firmware is running, waiting for the module to reset\n");
++			ret = -ENODEV;
+ 			goto fail;
+-		/* we are done */
+-		complete(&devinfo->dev_init_done);
++		}
++		/* attach from a work item, see brcmf_usb_attach_work() */
++		INIT_WORK(&devinfo->attach_work, brcmf_usb_attach_work);
++		schedule_work(&devinfo->attach_work);
+ 		return 0;
+ 	}
+ 	bus->chip = bus_pub->devid;
+@@ -1552,6 +1594,7 @@
+ 	/* special entry for device with firmware loaded and running */
+ 	BRCMF_USB_DEVICE(BRCM_USB_BCMFW_DEVICE_ID),
+ 	CYPRESS_USB_DEVICE(BRCM_USB_BCMFW_DEVICE_ID),
++	{ USB_DEVICE(BRCM_USB_VENDOR_ID_LG, BRCM_USB_BCMFW_DEVICE_ID) },
+ 	{ /* end: all zeroes */ }
+ };
+ 
