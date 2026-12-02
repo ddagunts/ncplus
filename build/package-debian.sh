@@ -139,8 +139,9 @@ with an Xfce desktop on the TV panel. It is not LG's operating system with somet
 it runs, it replaces LG's system entirely (LG's kernel, drivers and programs are not running).
 
 LG's system starts it without changing the TV: a kernel module (nckexec) warm-boots the new kernel
-from RAM, and the Debian root is an image file on this USB stick. Nothing is written to the TV's
-internal flash. Rebooting Debian, or a power cycle, brings back LG's system.
+from RAM, and the Debian root is an image file on this USB stick. The only things written to the
+TV's internal flash are the two files of the autostart (see Boot). Rebooting Debian, or a power
+cycle, brings back LG's system, which then starts Linux again while the stick is in.
 
 EXPERIMENTAL. Tested on one MT5398 NetCast TV. NO WARRANTY: you use it at your own risk.
 
@@ -197,6 +198,13 @@ Boot
      system keeps running and netcast/mainline/fire.log says why. If the TV freezes on LG's
      picture instead, it restarts LG's system by itself within about 2.5 min (watchdog);
      netcast/mainline/fire-history.log then says how far that attempt got.
+  4. Autostart: from then on, Linux starts by itself whenever the TV is switched on with the stick
+     in. Every fire.sh run makes sure LG's /mnt/cache/browser/extra_conf (run at every boot) ends
+     with a block that runs "fire.sh boot" from the stick as root, through a setuid copy of /bin/su
+     at /mnt/lg/cmn_data/browser/su. These two are the only files fire.sh writes on the TV's flash,
+     and only when they aren't right yet. The old extra_conf is saved at the root of the stick first
+     (extra_conf.orig, extra_conf.bak); putting extra_conf.orig back takes the autostart out.
+     To stay in LG's system: unplug the stick, or put a file named noautostart at its root.
 
 Using Debian
   - Xfce logs in as user "tv" (no password; sudo without a password).
@@ -213,8 +221,9 @@ Using Debian
   - LG's own remote works (not other brands'): arrows, OK = Enter, Back = Esc, Vol, Mute, CH +/-
     = Page Up/Down, colours = F1-F4. Power shuts Debian down and puts the TV in standby. Three
     presses within 30 s force it off (not tested).
-  - Back to LG's system: "sudo reboot" (the TV resets and starts LG's system normally, ~1 min).
-    If Debian hangs, the hardware watchdog does the same within ~2.5 min.
+  - Back to LG's system: "sudo reboot" (the TV resets and starts LG's system normally, ~1 min),
+    which then starts Linux again unless the stick has a noautostart file (see Boot).
+    If Debian hangs, the hardware watchdog resets the TV the same way within ~2.5 min.
 
 What works
   Both CPU cores, 1920x1080 at the panel's own 50 or 60 Hz, sound through the TV speakers

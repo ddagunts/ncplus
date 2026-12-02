@@ -44,8 +44,8 @@ The new debian.img replaces this whole system: packages you installed and files 
 settings at the root of the stick (wifi.conf, authorized_keys, rc.local, hostname, the SSH host
 keys, Bluetooth pairings) stay."""
 NEXT_NOTE = """\
-Next: go back to LG's system ("sudo reboot") and start Linux with fire.sh as usual. It installs
-%s first: netcast becomes netcast.old and netcast.new becomes netcast."""
+Next: "sudo reboot". LG's system starts Linux again with fire.sh (the autostart, or by hand),
+which installs %s first: netcast becomes netcast.old and netcast.new becomes netcast."""
 
 
 def say(*a):

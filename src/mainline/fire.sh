@@ -5,6 +5,11 @@
 #
 #   sh fire.sh probe                          # stage + OSD dry run, nothing is booted
 #   nohup sh fire.sh go >/dev/null 2>&1 &     # boot it (irreversible until power-cycle)
+#   sh fire.sh boot                           # "go", from LG's extra_conf at every boot
+#
+# Every run (once ncpreflight says ok) also makes sure LG's /mnt/cache/browser/extra_conf
+# starts "fire.sh boot" at every boot, so Linux starts by itself whenever the stick is in
+# (see "Autostart" below; a file named noautostart at the root of the stick skips it).
 #
 # "probe" loads nckexec (which reads the Image and DTB into staging pages), asks it to decode
 # OSD plane 3 exactly as the real fire would, logs the result to fire.log and unloads again.
@@ -41,7 +46,7 @@
 # ncpreflight says ok; don't bypass it.
 K=$(cd "$(dirname "$0")" && pwd)
 MODE=${1:-}
-case "$MODE" in probe|go) ;; *) echo "usage: fire.sh probe|go" >&2; exit 2;; esac
+case "$MODE" in probe|go|boot) ;; *) echo "usage: fire.sh probe|go|boot" >&2; exit 2;; esac
 HZ=${NETCAST_HZ:-60}
 case "$HZ" in 60|50|keep) ;; *) echo "fire.sh: NETCAST_HZ must be 60, 50 or keep" >&2; exit 2;; esac
 HIST="$K/fire-history.log"
@@ -53,6 +58,19 @@ if [ -f "$HIST" ] && [ "$(wc -l < "$HIST")" -gt 400 ]; then
 	tail -n 200 "$HIST" > "$HIST.tmp" && mv "$HIST.tmp" "$HIST"
 fi
 hist "start"
+
+# one fire.sh at a time (the boot-time one and one started by hand, say). An update's fire.sh
+# keeps the pid (exec), so it passes.
+LOCK=/tmp/ncplus-fire.lock
+if ! mkdir $LOCK 2>/dev/null; then
+	p=$(cat $LOCK/pid 2>/dev/null)
+	if [ -n "$p" ] && [ "$p" != $$ ] && kill -0 "$p" 2>/dev/null; then
+		echo "fire.sh: another fire.sh is running (pid $p)" >&2
+		hist "another fire.sh is running (pid $p)"
+		exit 1
+	fi
+fi
+echo $$ > $LOCK/pid
 
 # An update that netcast-update (in Debian) staged in netcast.new beside the netcast folder:
 # netcast becomes netcast.old (netcast-update --rollback stages it again) and netcast.new
@@ -111,6 +129,85 @@ for d in "$K" "$K/../tools"; do [ -z "$MEMSCAN" ] && [ -x "$d/memscan" ] && MEMS
 if ! RESULT=$("$PREFLIGHT" 2>&1) || [ "$RESULT" != "preflight: ok" ]; then
 	echo "fire.sh: ${RESULT:-preflight failed}: refusing to boot another kernel" >&2
 	exit 1
+fi
+
+# Autostart: LG's system runs /mnt/cache/browser/extra_conf (as user browser) at every boot.
+# Every run makes sure it ends with the block below, which starts "fire.sh boot" from the stick
+# through a setuid copy of /bin/su, and that the copy is there. These two are the only files
+# fire.sh writes on the TV's flash, and only when they aren't right yet: extra_conf is
+# backed up to the root of the stick first (extra_conf.orig once, extra_conf.bak each time),
+# keeps everything else except other lines that start a netcast/mainline/fire.sh (an older,
+# hand-written autostart), and is replaced by rename. A file named noautostart at the root of
+# the stick makes "boot" stop there.
+EXTRA=/mnt/cache/browser/extra_conf
+SU=/mnt/lg/cmn_data/browser/su
+AUTO_BEGIN="# ncplus autostart: begin"
+AUTO_END="# ncplus autostart: end"
+STICK=${K%/netcast/mainline}
+auto_block() {
+	cat <<EOF
+$AUTO_BEGIN (netcast/mainline/fire.sh on the USB stick keeps this block as it is)
+# Starts Linux from the stick at every boot: "fire.sh boot" as root, through $SU.
+# A file named noautostart at the root of the stick skips it.
+(
+	n=0
+	while [ \$n -lt 60 ]; do
+		for f in /mnt/usb/usb*/Drive*/netcast/mainline/fire.sh; do
+			if [ -f "\$f" ]; then
+				$SU -c "sh \$f boot"
+				exit 0
+			fi
+		done
+		n=\$((n + 1))
+		sleep 2
+	done
+) </dev/null >/dev/null 2>&1 &
+$AUTO_END
+EOF
+}
+su_ok() {
+	[ -f $SU ] && [ ! -L $SU ] || return 1
+	set -- $(ls -ln $SU)
+	[ "$1" = -rwsr-xr-x ] && [ "$3" = 0 ] && [ "$(wc -c < $SU)" = "$(wc -c < /bin/su)" ]
+}
+ensure_autostart() {
+	[ "$(id -u)" = 0 ] && [ -d "${EXTRA%/*}" ] || return 0
+	if ! su_ok; then
+		mkdir -p "${SU%/*}"
+		if cp /bin/su $SU.ncplus && chown 0:0 $SU.ncplus && chmod 4755 $SU.ncplus && sync &&
+			mv $SU.ncplus $SU && sync; then
+			hist "autostart: copied /bin/su to $SU (4755)"
+		else
+			rm -f $SU.ncplus
+			hist "autostart: copying /bin/su to $SU failed"
+		fi
+	fi
+	rest=
+	[ -f $EXTRA ] && rest=$(sed -e "/^$AUTO_BEGIN/,/^$AUTO_END/d" -e '\#netcast/mainline/fire\.sh#d' $EXTRA)
+	if [ -n "$rest" ]; then
+		new=$(printf '%s\n%s' "$rest" "$(auto_block)")
+	else
+		new=$(printf '#!/bin/sh\n%s' "$(auto_block)")
+	fi
+	[ -f $EXTRA ] && [ "$(cat $EXTRA)" = "$new" ] && return 0
+	if [ -f $EXTRA ]; then
+		[ -f "$STICK/extra_conf.orig" ] || cp $EXTRA "$STICK/extra_conf.orig"
+		cp $EXTRA "$STICK/extra_conf.bak" || { hist "autostart: no backup of extra_conf: not changed"; return 0; }
+		cp -p $EXTRA $EXTRA.ncplus
+	else
+		: > $EXTRA.ncplus && chmod 755 $EXTRA.ncplus
+	fi
+	if printf '%s\n' "$new" > $EXTRA.ncplus && sync && mv $EXTRA.ncplus $EXTRA && sync; then
+		hist "autostart: extra_conf updated (the old one in extra_conf.bak at the root of the stick)"
+	else
+		rm -f $EXTRA.ncplus
+		hist "autostart: writing extra_conf failed"
+	fi
+}
+ensure_autostart
+if [ "$MODE" = boot ] && [ -e "$STICK/noautostart" ]; then
+	hist "noautostart on the stick: staying in LG's system"
+	exit 0
 fi
 
 # The TV's own OpenGL ES userspace (PowerVR DDK 1.9, LG's build) for the mainline SGX driver:

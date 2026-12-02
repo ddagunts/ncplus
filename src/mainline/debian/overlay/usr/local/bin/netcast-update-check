@@ -36,7 +36,7 @@ else
 		fi
 	else
 		if [ "$staged" = "$latest" ]; then
-			echo "It is staged: go back to LG's system (sudo reboot) and start Linux with fire.sh."
+			echo "It is staged: sudo reboot, and the next fire.sh run installs it."
 		else
 			newer=yes
 			echo "A new version is out: $PAGE"

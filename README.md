@@ -47,7 +47,9 @@ You need a root shell on the TV (telnet, see [openlgtv](https://github.com/openl
    nohup sh fire.sh go >/dev/null 2>&1 &        # boots Debian
    ```
 
-The telnet session drops and the desktop is up in about a minute. `sudo reboot` goes back to LG's system.
+The telnet session drops and the desktop is up in about a minute. From then on Linux starts by itself
+whenever the TV is switched on with the stick in ([Autostart](#autostart)): to stay in LG's system, unplug
+the stick or put a file named `noautostart` at its root.
 To update later, use **Check for Updates** in Debian's System menu, or delete the `netcast` folder and
 extract the new zip. Your settings at the root of the stick stay ([Updating](#updating)). The details are in [Getting started](#getting-started).
 
@@ -69,7 +71,7 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | Network shares | SMB 2.1/3 and NFS (v3, v4) clients. Built in 1.0, not tried on the TV yet |
 | Backlight | on/off |
 | LG remote | an ordinary input device (LG's own remotes only). Power shuts Debian down and puts the TV in standby. Three presses within 30 s force it off |
-| Reboot, watchdog | both return to LG's system. The kernel log survives in RAM |
+| Reboot, watchdog | both restart LG's system, which then starts Linux again ([Autostart](#autostart)). The kernel log survives in RAM |
 
 Not working: hardware decoding of codecs other than H.264, interlaced video, the tuner and the HDMI inputs
 
@@ -97,7 +99,25 @@ You need:
    nohup sh /mnt/usb/usb*/Drive1/netcast/mainline/fire.sh go >/dev/null 2>&1 &
    ```
 
-`sudo reboot` goes back to LG's system.
+`sudo reboot` restarts LG's system, which starts Linux again.
+
+### Autostart
+
+LG's system runs `/mnt/cache/browser/extra_conf` (the hook that gives you root telnet, as user `browser`)
+at every boot. Every `fire.sh` run, once the preflight check passes, makes sure that file ends with a
+block that waits for the stick (on any USB port) and runs `fire.sh boot` as root. So after the first
+`fire.sh`, Linux starts by itself whenever the TV is switched on with the stick in, also after
+`sudo reboot` and after a watchdog reset.
+
+- To stay in LG's system: unplug the stick, or put a file named `noautostart` at the root of the stick
+  (`fire.sh boot` then stops; `fire.sh go` by hand still works).
+- The block gets root through `/mnt/lg/cmn_data/browser/su`, a copy of `/bin/su` with mode 4755, which
+  `fire.sh` makes if it isn't there.
+- Those two files are the only ones `fire.sh` writes on the TV's flash, and only when they aren't right
+  yet. Before it changes `extra_conf` it saves it at the root of the stick (`extra_conf.orig` the first
+  time, `extra_conf.bak` every time). Everything else in it stays, except other lines that start a
+  `netcast/mainline/fire.sh` (an autostart written by hand), which the block replaces. To take the
+  autostart out, put `extra_conf.orig` back.
 
 ### Updating
 
@@ -525,9 +545,11 @@ built separately. See [docs/ncplus.md](docs/ncplus.md).
 
 ## Safety
 
-- Nothing here writes the TV's flash. Kernels are started from RAM, Debian lives in a file on the stick, and
-  changes to LG's running system are lost at power-off. The exceptions are tools that say so:
-  `ncdebug set`/`toggle` write the NVM EEPROM, and LG's service menu (`nckey instart`) saves what you change in it.
+- Nothing here writes the TV's flash, apart from the [autostart](#autostart). Kernels are started from RAM,
+  Debian lives in a file on the stick, and changes to LG's running system are lost at power-off. The
+  autostart is two files on LG's flash that `fire.sh` keeps in place: `extra_conf` and a setuid copy of
+  `su`. The other exceptions are tools that say so: `ncdebug set`/`toggle` write the NVM EEPROM, and LG's
+  service menu (`nckey instart`) saves what you change in it.
 - A kernel that misbehaves can leave these TVs permanently unbootable, with no way to recover. `fire.sh` runs
   `ncpreflight` (read-only) first and refuses on a TV that doesn't pass. Most retail sets don't: they are
   in RELEASE, and the check asks for [DEBUG](#what-debug-does). Don't bypass it.
