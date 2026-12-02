@@ -61,6 +61,9 @@ PKGS=(
 	elementary-xfce-icon-theme adwaita-icon-theme fonts-dejavu xdg-utils
 	firefox-esr htop wget net-tools dnsutils wireshark tcpdump nmap vlc freerdp3-wayland netsurf-gtk smbclient
 	systemd-zram-generator sudo strace zsh
+	# en_US.UTF-8 beside C.UTF-8 (the default), so programs that ask for it don't warn;
+	# whiptail and apt-utils for apt's questions (debconf's Readline fallback otherwise)
+	locales whiptail apt-utils
 	# TV speakers (kernel: mt5398-mixsnd, 48 kHz stereo only): PipeWire with its Pulse and
 	# ALSA front ends, so Firefox, VLC and plain ALSA programs all reach the card
 	pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils
@@ -139,6 +142,8 @@ mmdebstrap --mode=unshare --variant=minbase --architectures=armhf,armel \
 	--customize-hook='chmod 440 "$1/etc/sudoers.d/tv"' \
 	--customize-hook='chroot "$1" useradd -m -u 1000 -U -G video,input,render,sudo -s /bin/bash tv && chroot "$1" passwd -dq tv' \
 	--customize-hook='rm -f "$1"/etc/ssh/ssh_host_*' \
+	--customize-hook='echo "en_US.UTF-8 UTF-8" > "$1/etc/locale.gen" && chroot "$1" locale-gen' \
+	--customize-hook='sed -i "s/^AcceptEnv LANG LC_\\* /AcceptEnv /" "$1/etc/ssh/sshd_config" && ! grep -q "^AcceptEnv.*LANG" "$1/etc/ssh/sshd_config"' \
 	--customize-hook='ln -sf /run/systemd/resolve/stub-resolv.conf "$1/etc/resolv.conf"' \
 	--customize-hook='chroot "$1" systemctl enable systemd-networkd.service systemd-resolved.service systemd-timesyncd.service ssh.service netcast-autoreboot.service netcast-gfxtest.service netcast-pvr.service lightdm.service netcast-rclocal.service netcast-btstate.service netcast-hostname.service' \
 	--customize-hook='chroot "$1" systemctl mask systemd-firstboot.service systemd-pstore.service' \
