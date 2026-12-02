@@ -1,0 +1,17 @@
+# The TV's name from "hostname" at the root of the stick (netcast-hostname), set before the
+# network starts so that DHCP sends it.
+[Unit]
+Description=NetCast: hostname from the stick
+DefaultDependencies=no
+RequiresMountsFor=/mnt/stick
+After=local-fs.target
+Before=network-pre.target systemd-networkd.service sysinit.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/netcast-hostname
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

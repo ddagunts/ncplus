@@ -22,7 +22,7 @@ You need a root shell on the TV (telnet, see [openlgtv](https://github.com/openl
 
 1. Download the release zip, `netcast-debian.zip`, from the
    [releases page](https://github.com/ddagunts/ncplus/releases).
-2. Extract the release zip to the root of the flash drive: the `netcast` folder and three `.example` files
+2. Extract the release zip to the root of the flash drive: the `netcast` folder and four `.example` files
    go there.
 3. At the root of the stick, next to the `netcast` folder, copy the example files and edit the copies. All
    are optional:
@@ -30,12 +30,14 @@ You need a root shell on the TV (telnet, see [openlgtv](https://github.com/openl
    - `authorized_keys.example` to `authorized_keys`: your public SSH key ([SSH](#ssh))
    - `rc.local.example` to `rc.local`: commands to run at every boot, such as the time zone, mounts, the
      volume or a Bluetooth keyboard ([Boot script](#boot-script-rclocal))
+   - `hostname.example` to `hostname`: the TV's name on the network ([TV name](#tv-name-hostname))
 
    ```sh
    cd /media/you/STICK                          # the root of the stick
    cp wifi.conf.example wifi.conf
    cp authorized_keys.example authorized_keys
    cp rc.local.example rc.local
+   cp hostname.example hostname
    ```
 4. Eject the stick, plug it into the TV with a USB keyboard and mouse, and run this in the TV's root shell:
 
@@ -83,9 +85,9 @@ You need:
 
 1. Extract the release zip, `netcast-debian.zip` (or [build it](#building)), such that the `netcast` folder
    goes to the root of the flash drive. Set up [SSH](#ssh) and [Wi-Fi](#wi-fi) now if you want them, and a
-   [boot script](#boot-script-rclocal): the zip puts three `.example` files at the root of the stick, next to
-   the `netcast` folder. Copy them to `authorized_keys`, `wifi.conf` and `rc.local` in the same place and edit
-   the copies. Nothing reads the `.example` files themselves.
+   [boot script](#boot-script-rclocal) and a [name](#tv-name-hostname): the zip puts four `.example` files at the
+   root of the stick, next to the `netcast` folder. Copy them to `authorized_keys`, `wifi.conf`, `rc.local` and
+   `hostname` in the same place and edit the copies. Nothing reads the `.example` files themselves.
 2. From LG's shell, do a dry run. It runs the checks and boots nothing:
    ```sh
    sh /mnt/usb/usb*/Drive1/netcast/mainline/fire.sh probe
@@ -103,8 +105,8 @@ To see whether a new version is out, open **Applications > System > Check for Up
 `netcast-update-check`). It compares `netcast/VERSION` on the stick with the latest release on GitHub. It
 contacts GitHub only when you run it, and it doesn't download or change anything.
 
-Delete the `netcast` folder and extract the new zip. Your `authorized_keys`, `wifi.conf`, `rc.local`, the
-TV's SSH host keys (`ssh_host_keys`) and Bluetooth pairings (`bluetooth.tar`) are outside that folder, so they
+Delete the `netcast` folder and extract the new zip. Your `authorized_keys`, `wifi.conf`, `rc.local`,
+`hostname`, the TV's SSH host keys (`ssh_host_keys`) and Bluetooth pairings (`bluetooth.tar`) are outside that folder, so they
 stay as they are. The new
 `debian.img` replaces the old one, including the packages you installed and the files you saved in it. Up to
 1.1, `authorized_keys` and `wifi.conf` lived in `netcast/mainline/`. Debian still reads them there when the root
@@ -222,6 +224,16 @@ sudo journalctl -b -u netcast-rclocal
 
 In Debian the file is `/mnt/stick/rc.local`. To run it again without a reboot, use
 `sudo systemctl restart netcast-rclocal`.
+
+### TV name (hostname)
+
+The TV is called `netcast` on the network. To name it, copy
+[`hostname.example`](src/mainline/stick/hostname.example) at the root of the stick to `hostname` and put the
+name in the copy: letters, digits and `-`, at most 63, not starting or ending with `-` (upper case becomes
+lower case). Debian sets it at every boot, before the network starts, so DHCP already sends it and a router that
+resolves names finds the TV under it. A name that isn't valid is ignored (`sudo journalctl -b -u
+netcast-hostname` says why). In Debian the file is `/mnt/stick/hostname`; the new name takes effect at the
+next boot.
 
 ### Screen and backlight
 
@@ -471,7 +483,7 @@ built separately. See [docs/ncplus.md](docs/ncplus.md).
 
 | Path | |
 |---|---|
-| `src/mainline/` | the mainline system: kernel config, DTS, MT5398 drivers (`kernel/`) and patches, the initramfs, the Debian overlay, the example `authorized_keys`, `wifi.conf` and `rc.local` (`stick/`), `fire.sh` |
+| `src/mainline/` | the mainline system: kernel config, DTS, MT5398 drivers (`kernel/`) and patches, the initramfs, the Debian overlay, the example `authorized_keys`, `wifi.conf`, `rc.local` and `hostname` (`stick/`), `fire.sh` |
 | `src/mainline/sgx/` | the GPU driver: patches to TI's DDK 1.9 kernel module, the MT5398 system layer, EGL window-system module, tests (`sgxgltest`, `sgxscan`, `sgxflip`, `sgxupload`) |
 | `src/kmod/` | kernel modules for LG's 3.0.13 kernel: `nckexec` (warm boot into the mainline kernel, with the display, CPU1 and GPU hand-off), `xpadone` |
 | `src/libnc/` | the native runtime: HOA registration, window, EGL, input, text (FreeType), 2D helpers |

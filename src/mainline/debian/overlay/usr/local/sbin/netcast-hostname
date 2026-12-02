@@ -1,0 +1,28 @@
+#!/bin/sh
+# The TV's name from "hostname" at the root of the stick (src/mainline/stick/hostname.example):
+# the first line that isn't blank or a comment. Run before the network starts
+# (netcast-hostname.service), so DHCP sends it. Sets the running hostname, /etc/hostname and
+# /etc/hosts' 127.0.1.1 line. Without the file, or with a name that isn't valid, the name is
+# "netcast" (what the image ships).
+f=/mnt/stick/hostname
+def=netcast
+name=
+if [ -f "$f" ]; then
+	name=$(tr -d '\r' < "$f" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' |
+		grep -v -e '^#' -e '^$' | head -n 1 | tr 'A-Z' 'a-z')
+	if ! printf '%s' "$name" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+		echo "netcast-hostname: '$name' in $f is not a valid name (letters, digits and -, at most 63, not starting or ending with -): using $def"
+		name=
+	fi
+fi
+[ -n "$name" ] || name=$def
+if [ "$(cat /etc/hostname 2>/dev/null)" != "$name" ]; then
+	echo "$name" > /etc/hostname.new && mv /etc/hostname.new /etc/hostname
+fi
+if grep -q '^127\.0\.1\.1[[:space:]]' /etc/hosts; then
+	sed -i "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1\t$name/" /etc/hosts
+else
+	printf '127.0.1.1\t%s\n' "$name" >> /etc/hosts
+fi
+echo "$name" > /proc/sys/kernel/hostname	# (the hostname tool may not be in the image)
+echo "netcast-hostname: $name"

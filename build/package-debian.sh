@@ -159,7 +159,7 @@ Before you start
   - A FAT32 USB stick of 8 GB or more.
 
 Install
-  1. Unzip this archive onto the root of the stick. You get a "netcast" folder and three
+  1. Unzip this archive onto the root of the stick. You get a "netcast" folder and four
      .example files beside it. Your own settings go beside them too, at the root of the stick:
   2. For SSH: copy authorized_keys.example to authorized_keys and put your public key(s) in the
      copy, one per line. They log in as root and are copied to root's keys at every boot.
@@ -168,11 +168,13 @@ Install
   4. For commands to run at every boot (the time zone, mounting disks and shares, the starting
      volume, a Bluetooth keyboard): copy rc.local.example to rc.local and uncomment what you want.
      It runs as root; its output goes to rc.local.log beside it.
+  5. To give the TV a name on the network (default "netcast"): copy hostname.example to hostname
+     and put the name in the copy (letters, digits and "-").
      The .example files themselves are never read.
 
 Updating
   Delete the old "netcast" folder and unzip the new release. Your authorized_keys, wifi.conf,
-  rc.local, the TV's SSH host keys (ssh_host_keys, saved at the first boot) and Bluetooth
+  rc.local, hostname, the TV's SSH host keys (ssh_host_keys, saved at the first boot) and Bluetooth
   pairings (bluetooth.tar) at the root of the stick stay as they are. The new debian.img replaces everything you
   installed or saved in the old one. Up to 1.1, authorized_keys and wifi.conf lived in
   netcast/mainline/. They are still read there when the root has none, but go away with that

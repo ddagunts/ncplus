@@ -1,0 +1,16 @@
+# EXAMPLE: this file is not read. Copy it to "hostname" in the same folder
+# (the root of the stick, next to the "netcast" folder; no ".example" or ".txt" at the end)
+# and edit the copy. Unzipping a newer release leaves the copy alone.
+#
+# The TV's name on the network. Debian sets it at every boot, before the network starts, so
+# the DHCP server (your router) gets it too: you can then reach the TV as <name> or <name>.lan
+# if your router resolves names. Without the file the name is "netcast".
+#
+# Letters, digits and "-", at most 63, not starting or ending with "-". Upper case becomes
+# lower case. Lines starting with "#" and blank lines are ignored; the first other line is
+# the name. Windows line endings are fine. A name that isn't valid is ignored (the journal
+# says why: sudo journalctl -b -u netcast-hostname).
+#
+# In Debian this file is /mnt/stick/hostname. After editing it, reboot.
+
+living-room-tv
