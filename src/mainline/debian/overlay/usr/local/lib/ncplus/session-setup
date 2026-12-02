@@ -14,17 +14,24 @@ done_() { grep -qx "$1" "$state"; }
 mark() { echo "$1" >> "$state"; }
 
 for app in ncplus-media netcast-update-check; do
-	done_ "icon $app" && continue
 	src=/usr/share/applications/$app.desktop dst=$desk/$app.desktop
 	[ -f "$src" ] || continue
-	[ -e "$dst" ] || install -m 755 "$src" "$dst"
+	if ! done_ "icon $app"; then
+		[ -e "$dst" ] || install -m 755 "$src" "$dst"
+		mark "icon $app"
+	fi
+	# trusted once it worked (until then at every login), and only while it is our file;
 	# gvfsd-metadata may still be starting with the session: a few tries
+	done_ "trusted $app" && continue
+	cmp -s "$src" "$dst" || continue
 	for i in 1 2 3 4 5; do
-		gio set -t string "$dst" metadata::xfce-exe-checksum \
-			"$(sha256sum "$dst" | cut -d ' ' -f 1)" 2>/dev/null && break
+		if gio set -t string "$dst" metadata::xfce-exe-checksum \
+			"$(sha256sum "$dst" | cut -d ' ' -f 1)"; then
+			mark "trusted $app"
+			break
+		fi
 		sleep 2
 	done
-	mark "icon $app"
 done
 
 if ! done_ 'key Home'; then
