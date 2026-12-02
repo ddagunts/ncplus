@@ -209,6 +209,20 @@ module_param(lazy_untile, bool, 0644);
 MODULE_PARM_DESC(lazy_untile, "NV12: no NV12 copy for buffers the video plane shows tiled [default on]");
 
 /*
+ * NV12: a picture 1920 wide but shorter than 1080 lines (a letterboxed film: 1920x800, 816,
+ * 960...) is decoded into the middle of a black 1920x1088 tiled frame, so that mt5398-vplane can
+ * scan it out as it does a 1080p picture, instead of the CPU untiling it here and tiling it again
+ * there (about 20 ms a picture: 1080p24 films stuttered, 2026-12-02). Costs only memory: 3.1 MB
+ * a buffer instead of 2.4 for 1920x816.
+ */
+static bool letterbox = true;
+module_param(letterbox, bool, 0644);
+MODULE_PARM_DESC(letterbox, "NV12: decode 1920-wide pictures under 1080 lines into a black 1080p frame [default on]");
+
+#define LB_W		1920
+#define LB_H		1088		/* 1080 in 64x32 tiles */
+
+/*
  * NV12 mode: the tiled picture behind a CAPTURE buffer. Refcounted, as mt5398-vplane may still
  * scan it out after the decoder freed its buffers; listed (by the CAPTURE plane's mem_priv,
  * which is the priv of its dma-buf exports) while the decoder owns it.
@@ -222,6 +236,8 @@ struct mt5398_vdec_frame {
 	dma_addr_t dma;
 	size_t size;
 	u32 width, height;
+	u32 top;			/* letterbox: black lines above the picture (whole tile rows), or 0 */
+	u32 chroma_off;			/* picture chroma - picture luma */
 	bool scanout;			/* the video plane shows it tiled: no NV12 copy needed */
 	struct work_struct free_work;
 };
@@ -233,8 +249,9 @@ struct vdec_aux {
 	dma_addr_t mv;			/* motion vectors of the picture in this CAPTURE buffer */
 	void *mv_cookie;		/* dma_alloc_attrs' return (NO_KERNEL_MAPPING): needed to free */
 	struct mt5398_vdec_frame *frame;	/* NV12 mode */
-	void *tiled;			/* = frame->va, or NULL */
-	dma_addr_t tiled_dma;
+	void *tiled;			/* the picture's luma in frame->va (past the black top), or NULL */
+	dma_addr_t tiled_dma;		/* the same, for the decoder */
+	u32 chroma_off;
 	size_t mv_size, tiled_size;
 };
 
@@ -902,9 +919,9 @@ static bool native_fmt(struct vdec_ctx *ctx)
 }
 
 /* untile one frame into NV12 (only the coded area) */
-static void untile(u8 *dst, u32 bpl, const u8 *src, u32 w, u32 h)
+static void untile(u8 *dst, u32 bpl, const u8 *src, const u8 *csrc, u32 w, u32 h)
 {
-	u32 stride = tiled_stride(w), lsize = tiled_luma_size(w, h), tx, ty, y;
+	u32 stride = tiled_stride(w), tx, ty, y;
 	const u8 *s = src;
 	u8 *dc = dst + bpl * h;
 
@@ -912,7 +929,7 @@ static void untile(u8 *dst, u32 bpl, const u8 *src, u32 w, u32 h)
 		for (tx = 0; tx < stride; tx += 64, s += 64 * 32)
 			for (y = 0; y < 32 && ty + y < h; y++)
 				memcpy(dst + (ty + y) * bpl + tx, s + 64 * y, min(64u, w - min(w, tx)));
-	s = src + lsize;
+	s = csrc;
 	for (ty = 0; ty < h / 2; ty += 16)
 		for (tx = 0; tx < stride; tx += 64, s += 64 * 16)
 			for (y = 0; y < 16 && ty + y < h / 2; y++)
@@ -993,8 +1010,11 @@ static int prepare_run(struct vdec_ctx *ctx, struct vdec_run *run)
 		run->luma = vb2_dma_contig_plane_dma_addr(&run->dst->vb2_buf, 0);
 	else
 		run->luma = aux->tiled_dma;
-	run->chroma = run->luma + tiled_luma_size(ctx->decoded_fmt.fmt.pix_mp.width,
-						  ctx->decoded_fmt.fmt.pix_mp.height);
+	if (native_fmt(ctx))
+		run->chroma = run->luma + tiled_luma_size(ctx->decoded_fmt.fmt.pix_mp.width,
+							  ctx->decoded_fmt.fmt.pix_mp.height);
+	else
+		run->chroma = run->luma + aux->chroma_off;
 	run->mv = aux->mv;
 	run->stride_mbs = tiled_stride(ctx->decoded_fmt.fmt.pix_mp.width) / 16;
 
@@ -1049,7 +1069,7 @@ static int decode(struct vdec_ctx *ctx, struct vdec_run *run)
 	if (aux->tiled && sync_before) {
 		u64 t = ktime_get_ns();
 
-		dma_sync_single_for_device(v->dev, aux->tiled_dma, aux->tiled_size, DMA_BIDIRECTIONAL);
+		dma_sync_single_for_device(v->dev, aux->frame->dma, aux->frame->size, DMA_BIDIRECTIONAL);
 		v->sync_dev_ns += ktime_get_ns() - t;
 	}
 	/*
@@ -1068,12 +1088,13 @@ static int decode(struct vdec_ctx *ctx, struct vdec_run *run)
 		u8 *dst = vb2_plane_vaddr(&run->dst->vb2_buf, 0);
 		u64 t = ktime_get_ns();
 
-		dma_sync_single_for_cpu(v->dev, aux->tiled_dma, aux->tiled_size, DMA_BIDIRECTIONAL);
+		dma_sync_single_for_cpu(v->dev, aux->frame->dma, aux->frame->size, DMA_BIDIRECTIONAL);
 		v->sync_cpu_ns += ktime_get_ns() - t;
 		if (!dst)
 			return -EFAULT;
 		t = ktime_get_ns();
-		untile(dst, f->plane_fmt[0].bytesperline, aux->tiled, f->width, f->height);
+		untile(dst, f->plane_fmt[0].bytesperline, aux->tiled, aux->tiled + aux->chroma_off,
+		       f->width, f->height);
 		t = ktime_get_ns() - t;
 		v->untiles++;
 		v->untile_ns += t;
@@ -1397,13 +1418,27 @@ static struct mt5398_vdec_frame *frame_new(struct vdec_dev *v, void *mem_priv, u
 {
 	struct mt5398_vdec_frame *f = kzalloc(sizeof(*f), GFP_KERNEL);
 
+	u32 fh = ALIGN(h, 32);
+
 	if (!f)
 		return NULL;
-	f->size = tiled_luma_size(w, h) * 3 / 2;
+	if (letterbox && tiled_stride(w) == LB_W && fh < LB_H) {
+		/* centred on the 1080 lines shown, in whole tile rows (16 chroma lines each) */
+		f->top = min(DIV_ROUND_CLOSEST((1080 - h) / 2, 32) * 32, LB_H - fh);
+		fh = LB_H;
+	}
+	f->size = tiled_stride(w) * fh * 3 / 2;
+	f->chroma_off = tiled_stride(w) * (fh - f->top / 2);
 	f->va = dma_alloc_noncoherent(v->dev, f->size, &f->dma, DMA_BIDIRECTIONAL, GFP_KERNEL);
 	if (!f->va) {
 		kfree(f);
 		return NULL;
+	}
+	if (f->top) {
+		/* the black around the picture: the decoder never writes there */
+		memset(f->va, 0x10, tiled_stride(w) * fh);
+		memset(f->va + tiled_stride(w) * fh, 0x80, tiled_stride(w) * fh / 2);
+		dma_sync_single_for_device(v->dev, f->dma, f->size, DMA_TO_DEVICE);
 	}
 	kref_init(&f->ref);
 	INIT_WORK(&f->free_work, frame_free_work);
@@ -1448,6 +1483,7 @@ struct mt5398_vdec_frame *mt5398_vdec_frame_get(struct dma_buf *dbuf,
 		info->width = found->width;
 		info->height = found->height;
 		info->stride = tiled_stride(found->width);
+		info->top = found->top;
 	}
 	return found;
 }
@@ -1502,9 +1538,10 @@ static int vdec_buf_init(struct vb2_buffer *vb)
 			dma_free_attrs(dev, aux->mv_size, aux->mv_cookie, aux->mv, DMA_ATTR_NO_KERNEL_MAPPING);
 			goto nomem;
 		}
-		aux->tiled = aux->frame->va;
-		aux->tiled_dma = aux->frame->dma;
+		aux->tiled = aux->frame->va + tiled_stride(f->width) * aux->frame->top;
+		aux->tiled_dma = aux->frame->dma + tiled_stride(f->width) * aux->frame->top;
 		aux->tiled_size = aux->frame->size;
+		aux->chroma_off = aux->frame->chroma_off;
 	}
 	return 0;
 nomem:

@@ -12,11 +12,16 @@
 struct dma_buf;
 struct mt5398_vdec_frame;
 
-/* what a frame holds: 64x32 luma tiles from @luma, CbCr tiles after @stride * ALIGN(@height, 32) */
+/*
+ * What a frame holds: 64x32 luma tiles from @luma, CbCr tiles after @stride * ALIGN(@height, 32).
+ * A letterboxed frame (@top > 0) is a whole 1920x1088 frame instead (CbCr after @stride * 1088),
+ * black but for the @width x @height picture @top lines down.
+ */
 struct mt5398_vdec_frame_info {
 	dma_addr_t luma;
 	u32 width, height;		/* coded size (1920x1088 for 1080p) */
 	u32 stride;			/* bytes per tile row / 32 lines */
+	u32 top;			/* letterboxed: black lines above the picture, else 0 */
 };
 
 #if IS_ENABLED(CONFIG_VIDEO_MT5398_VDEC)

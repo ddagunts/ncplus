@@ -672,8 +672,14 @@ static void find_vdec_frame(struct vplane *vp, struct vplane_buf *buf)
 		return;
 	if (fi.height >= vp->fmt.height)
 		buf->chroma_h = fi.height;
-	if (direct && fi.width == m->w && fi.stride == m->w && vp->fmt.width == m->w &&
-	    ALIGN(fi.height, 32) == ALIGN(m->h, 32) && vp->fmt.height == m->h) {
+	/*
+	 * Scanned out as it is: a picture of the mode's size, or a letterboxed one that the decoder
+	 * put in the middle of a black frame of the mode's size (fi.top > 0, 1080p only).
+	 */
+	if (direct && fi.stride == m->w &&
+	    ((fi.width == m->w && vp->fmt.width == m->w &&
+	      ALIGN(fi.height, 32) == ALIGN(m->h, 32) && vp->fmt.height == m->h) ||
+	     (fi.top && m == MODE_1080P))) {
 		buf->frame = f;
 		buf->tiled = fi.luma;
 		mt5398_vdec_frame_scanout(f);
