@@ -1,7 +1,7 @@
 #!/bin/bash
 # vinstall.sh: put freshly built video modules and netcastsink on the TV's Debian and reload the
 # modules (from the PC; NETCAST_SSH=root@<TV address> or a user with passwordless sudo, port 2222).
-#   mt5398-vdec.ko, mt5398-vplane.ko  from the kernel build tree (third_party/mainline/linux-*/kbuild;
+#   mt5398-vdec.ko, mt5398-vplane.ko  from the kernel build tree (third_party/mainline/linux-$KV/kbuild;
 #                                     after copying src/mainline/kernel over it and "make modules")
 #   libgstnetcastsink.so             from src/mainline/gst/build.sh
 #   vmeasure.sh                      to /root/vdec/
@@ -9,13 +9,14 @@
 # while nothing plays (close Parole first).
 set -euo pipefail
 TOP="$(cd "$(dirname "$0")/../../.." && pwd)"
-KB=$(echo "$TOP"/third_party/mainline/linux-*/kbuild)
+. "$TOP/src/mainline/kernel.env"
+KB="$TOP/third_party/mainline/linux-$KV/kbuild"
 KO="$KB/drivers/media/platform/mediatek/mt5398"
 SO="$TOP/third_party/mainline/out/libgstnetcastsink.so"
 T=${NETCAST_SSH:?set NETCAST_SSH=root@<TV address>}
 SSH=(ssh -p 2222 -o ConnectTimeout=8 "$T")
 
-"${SSH[@]}" 'test "$(uname -r)" = 6.12.119' || { echo "the TV isn't running our Debian" >&2; exit 1; }
+"${SSH[@]}" "test \"\$(uname -r)\" = $KV" || { echo "the TV isn't running our Debian ($KV)" >&2; exit 1; }
 scp -q -P 2222 "$KO/mt5398-vdec.ko" "$KO/mt5398-vplane.ko" "$SO" \
 	"$TOP/src/mainline/vplanetest/vmeasure.sh" "$T:/tmp/"
 "${SSH[@]}" sudo -n sh -s <<'EOF'

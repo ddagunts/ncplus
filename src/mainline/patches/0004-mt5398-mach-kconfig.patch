@@ -1,7 +1,8 @@
-diff -ruN a/arch/arm/Kconfig b/arch/arm/Kconfig
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index ffbc7f3..6dbae30 100644
 --- a/arch/arm/Kconfig
 +++ b/arch/arm/Kconfig
-@@ -411,6 +411,8 @@
+@@ -415,6 +415,8 @@ source "arch/arm/mach-mmp/Kconfig"
  
  source "arch/arm/mach-mstar/Kconfig"
  
@@ -10,10 +11,11 @@ diff -ruN a/arch/arm/Kconfig b/arch/arm/Kconfig
  source "arch/arm/mach-mv78xx0/Kconfig"
  
  source "arch/arm/mach-mvebu/Kconfig"
-diff -ruN a/arch/arm/Makefile b/arch/arm/Makefile
+diff --git a/arch/arm/Makefile b/arch/arm/Makefile
+index 573813e..79d2ec0 100644
 --- a/arch/arm/Makefile
 +++ b/arch/arm/Makefile
-@@ -202,6 +202,7 @@
+@@ -202,6 +202,7 @@ machine-$(CONFIG_ARCH_MEDIATEK)		+= mediatek
  machine-$(CONFIG_ARCH_MILBEAUT)		+= milbeaut
  machine-$(CONFIG_ARCH_MXS)		+= mxs
  machine-$(CONFIG_ARCH_MSTARV7)		+= mstar

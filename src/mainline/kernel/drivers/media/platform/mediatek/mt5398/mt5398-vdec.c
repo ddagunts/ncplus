@@ -319,6 +319,12 @@ static inline struct vdec_ctx *fh_to_ctx(struct v4l2_fh *fh)
 	return container_of(fh, struct vdec_ctx, fh);
 }
 
+/* the V4L2 core passes NULL as the ioctl handlers' priv (Linux 7.x): the context is the file's */
+static inline struct vdec_ctx *file_to_ctx(struct file *file)
+{
+	return fh_to_ctx(file_to_v4l2_fh(file));
+}
+
 /* ---- register access (optionally traced, as "W addr value" / "R addr value") ---- */
 
 static void tr(struct vdec_dev *v, char rw, int b, u32 off, u32 val)
@@ -1097,7 +1103,7 @@ static void run_work(struct work_struct *work)
 	req = run.src->vb2_buf.req_obj.req;
 	if (req)
 		v4l2_ctrl_request_setup(req, &ctx->hdl);
-	v4l2_m2m_buf_copy_metadata(run.src, run.dst, true);
+	v4l2_m2m_buf_copy_metadata(run.src, run.dst);
 
 	run.sps = find_ctrl(ctx, V4L2_CID_STATELESS_H264_SPS)->p_cur.p;
 	run.pps = find_ctrl(ctx, V4L2_CID_STATELESS_H264_PPS)->p_cur.p;
@@ -1269,13 +1275,13 @@ static int vdec_enum_fmt_cap(struct file *file, void *priv, struct v4l2_fmtdesc 
 
 static int vdec_g_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
-	*f = fh_to_ctx(priv)->coded_fmt;
+	*f = file_to_ctx(file)->coded_fmt;
 	return 0;
 }
 
 static int vdec_g_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
-	*f = fh_to_ctx(priv)->decoded_fmt;
+	*f = file_to_ctx(file)->decoded_fmt;
 	return 0;
 }
 
@@ -1287,7 +1293,7 @@ static int vdec_try_fmt_out(struct file *file, void *priv, struct v4l2_format *f
 
 static int vdec_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
-	struct vdec_ctx *ctx = fh_to_ctx(priv);
+	struct vdec_ctx *ctx = file_to_ctx(file);
 	struct v4l2_pix_format_mplane *p = &f->fmt.pix_mp;
 	u32 fourcc = p->pixelformat == V4L2_PIX_FMT_MT5398_TILED ? p->pixelformat : V4L2_PIX_FMT_NV12;
 
@@ -1298,7 +1304,7 @@ static int vdec_try_fmt_cap(struct file *file, void *priv, struct v4l2_format *f
 
 static int vdec_s_fmt_out(struct file *file, void *priv, struct v4l2_format *f)
 {
-	struct vdec_ctx *ctx = fh_to_ctx(priv);
+	struct vdec_ctx *ctx = file_to_ctx(file);
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct v4l2_pix_format_mplane *cap = &ctx->decoded_fmt.fmt.pix_mp;
 
@@ -1330,7 +1336,7 @@ static void set_cap_memops(struct vdec_ctx *ctx)
 
 static int vdec_s_fmt_cap(struct file *file, void *priv, struct v4l2_format *f)
 {
-	struct vdec_ctx *ctx = fh_to_ctx(priv);
+	struct vdec_ctx *ctx = file_to_ctx(file);
 
 	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)))
 		return -EBUSY;
@@ -1579,8 +1585,6 @@ static const struct vb2_ops vdec_qops = {
 	.buf_out_validate = vdec_buf_out_validate,
 	.buf_request_complete = vdec_buf_request_complete,
 	.stop_streaming = vdec_stop_streaming,
-	.wait_prepare = vb2_ops_wait_prepare,
-	.wait_finish = vb2_ops_wait_finish,
 };
 
 static int vdec_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *dst)
@@ -1658,8 +1662,7 @@ static int vdec_open(struct file *file)
 		ret = PTR_ERR(ctx->fh.m2m_ctx);
 		goto err_hdl;
 	}
-	file->private_data = &ctx->fh;
-	v4l2_fh_add(&ctx->fh);
+	v4l2_fh_add(&ctx->fh, file);
 	return 0;
 
 err_hdl:
@@ -1672,9 +1675,9 @@ err_hdl:
 
 static int vdec_release(struct file *file)
 {
-	struct vdec_ctx *ctx = fh_to_ctx(file->private_data);
+	struct vdec_ctx *ctx = file_to_ctx(file);
 
-	v4l2_fh_del(&ctx->fh);
+	v4l2_fh_del(&ctx->fh, file);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	v4l2_ctrl_handler_free(&ctx->hdl);
 	v4l2_fh_exit(&ctx->fh);

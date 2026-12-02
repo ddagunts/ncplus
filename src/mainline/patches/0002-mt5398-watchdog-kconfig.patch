@@ -1,7 +1,8 @@
-diff -ruN a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index f7d0a0c..e9b6563 100644
 --- a/drivers/watchdog/Kconfig
 +++ b/drivers/watchdog/Kconfig
-@@ -886,6 +886,14 @@
+@@ -965,6 +965,14 @@ config MEDIATEK_WATCHDOG
  	  To compile this driver as a module, choose M here: the
  	  module will be called mtk_wdt.
  
@@ -16,10 +17,11 @@ diff -ruN a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
  config DIGICOLOR_WATCHDOG
  	tristate "Conexant Digicolor SoCs watchdog support"
  	depends on ARCH_DIGICOLOR || COMPILE_TEST
-diff -ruN a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+index 9ac4066..f188f03 100644
 --- a/drivers/watchdog/Makefile
 +++ b/drivers/watchdog/Makefile
-@@ -79,6 +79,7 @@
+@@ -82,6 +82,7 @@ obj-$(CONFIG_TEGRA_WATCHDOG) += tegra_wdt.o
  obj-$(CONFIG_MESON_GXBB_WATCHDOG) += meson_gxbb_wdt.o
  obj-$(CONFIG_MESON_WATCHDOG) += meson_wdt.o
  obj-$(CONFIG_MEDIATEK_WATCHDOG) += mtk_wdt.o

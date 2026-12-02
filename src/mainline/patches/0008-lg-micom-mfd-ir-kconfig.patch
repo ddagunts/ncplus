@@ -1,7 +1,8 @@
-diff -ruN a/drivers/media/rc/Kconfig b/drivers/media/rc/Kconfig
+diff --git a/drivers/media/rc/Kconfig b/drivers/media/rc/Kconfig
+index 0a8aeaf..e1aa8ff 100644
 --- a/drivers/media/rc/Kconfig
 +++ b/drivers/media/rc/Kconfig
-@@ -261,6 +261,13 @@
+@@ -262,6 +262,13 @@ config IR_ITE_CIR
  	   To compile this driver as a module, choose M here: the
  	   module will be called ite-cir.
  
@@ -15,10 +16,11 @@ diff -ruN a/drivers/media/rc/Kconfig b/drivers/media/rc/Kconfig
  config IR_MCEUSB
  	tristate "Windows Media Center Ed. eHome Infrared Transceiver"
  	depends on USB
-diff -ruN a/drivers/media/rc/Makefile b/drivers/media/rc/Makefile
+diff --git a/drivers/media/rc/Makefile b/drivers/media/rc/Makefile
+index 2bca6f7..0dd427c 100644
 --- a/drivers/media/rc/Makefile
 +++ b/drivers/media/rc/Makefile
-@@ -36,6 +36,7 @@
+@@ -36,6 +36,7 @@ obj-$(CONFIG_IR_IMG) += img-ir/
  obj-$(CONFIG_IR_IMON) += imon.o
  obj-$(CONFIG_IR_IMON_RAW) += imon_raw.o
  obj-$(CONFIG_IR_ITE_CIR) += ite-cir.o
@@ -26,10 +28,11 @@ diff -ruN a/drivers/media/rc/Makefile b/drivers/media/rc/Makefile
  obj-$(CONFIG_IR_MCEUSB) += mceusb.o
  obj-$(CONFIG_IR_MESON) += meson-ir.o
  obj-$(CONFIG_IR_MESON_TX) += meson-ir-tx.o
-diff -ruN a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
+diff --git a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
+index 857ca3b..470a93d 100644
 --- a/drivers/mfd/Kconfig
 +++ b/drivers/mfd/Kconfig
-@@ -1541,6 +1541,13 @@
+@@ -1661,6 +1661,13 @@ config MFD_TI_AM335X_TSCADC
  	  To compile this driver as a module, choose M here: the
  	  module will be called ti_am335x_tscadc.
  
@@ -43,10 +46,11 @@ diff -ruN a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
  config MFD_LP3943
  	tristate "TI/National Semiconductor LP3943 MFD Driver"
  	depends on I2C
-diff -ruN a/drivers/mfd/Makefile b/drivers/mfd/Makefile
+diff --git a/drivers/mfd/Makefile b/drivers/mfd/Makefile
+index 72d3944..7906d36 100644
 --- a/drivers/mfd/Makefile
 +++ b/drivers/mfd/Makefile
-@@ -149,6 +149,7 @@
+@@ -154,6 +154,7 @@ obj-$(CONFIG_MFD_AXP20X)	+= axp20x.o
  obj-$(CONFIG_MFD_AXP20X_I2C)	+= axp20x-i2c.o
  obj-$(CONFIG_MFD_AXP20X_RSB)	+= axp20x-rsb.o
  

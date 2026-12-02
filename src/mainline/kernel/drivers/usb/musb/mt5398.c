@@ -432,7 +432,7 @@ MODULE_DEVICE_TABLE(of, mt5398_musb_match);
 
 static struct platform_driver mt5398_musb_driver = {
 	.probe		= mt5398_probe,
-	.remove_new	= mt5398_remove,
+	.remove		= mt5398_remove,
 	.driver		= {
 		.name		= "musb-mt5398",
 		.of_match_table	= mt5398_musb_match,

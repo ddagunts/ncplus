@@ -1,15 +1,17 @@
-diff -ruN a/drivers/media/platform/mediatek/Kconfig b/drivers/media/platform/mediatek/Kconfig
+diff --git a/drivers/media/platform/mediatek/Kconfig b/drivers/media/platform/mediatek/Kconfig
+index 84104e2..fc2dc95 100644
 --- a/drivers/media/platform/mediatek/Kconfig
 +++ b/drivers/media/platform/mediatek/Kconfig
-@@ -7,3 +7,4 @@
+@@ -7,3 +7,4 @@ source "drivers/media/platform/mediatek/mdp/Kconfig"
  source "drivers/media/platform/mediatek/vcodec/Kconfig"
  source "drivers/media/platform/mediatek/vpu/Kconfig"
  source "drivers/media/platform/mediatek/mdp3/Kconfig"
 +source "drivers/media/platform/mediatek/mt5398/Kconfig"
-diff -ruN a/drivers/media/platform/mediatek/Makefile b/drivers/media/platform/mediatek/Makefile
+diff --git a/drivers/media/platform/mediatek/Makefile b/drivers/media/platform/mediatek/Makefile
+index 38e6ba9..7e71754 100644
 --- a/drivers/media/platform/mediatek/Makefile
 +++ b/drivers/media/platform/mediatek/Makefile
-@@ -4,3 +4,4 @@
+@@ -4,3 +4,4 @@ obj-y += mdp/
  obj-y += vcodec/
  obj-y += vpu/
  obj-y += mdp3/

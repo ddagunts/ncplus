@@ -1,7 +1,8 @@
-diff -ruN a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
---- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c	2026-12-01 11:02:17.177304607 -0500
-+++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c	2026-12-01 11:02:39.877315249 -0500
-@@ -143,6 +143,7 @@
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
+index 97242f7..1c2f0ae 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
+@@ -143,6 +143,7 @@ struct brcmf_usbdev_info {
  	struct usb_device *usbdev;
  	struct device *dev;
  	struct completion dev_init_done;
@@ -9,7 +10,7 @@ diff -ruN a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c b/drivers/net
  
  	int ctl_in_pipe, ctl_out_pipe;
  	struct urb *ctl_urb; /* URB for control endpoint */
-@@ -1214,6 +1215,47 @@
+@@ -1220,6 +1221,47 @@ error:
  	device_release_driver(dev);
  }
  
@@ -57,8 +58,8 @@ diff -ruN a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c b/drivers/net
  static struct brcmf_fw_request *
  brcmf_usb_prepare_fw_request(struct brcmf_usbdev_info *devinfo)
  {
-@@ -1277,14 +1319,14 @@
- 	}
+@@ -1286,14 +1328,14 @@ static int brcmf_usb_probe_cb(struct brcmf_usbdev_info *devinfo,
+ 		goto fail;
  
  	if (!brcmf_usb_dlneeded(devinfo)) {
 -		ret = brcmf_alloc(devinfo->dev, devinfo->settings);
@@ -79,7 +80,7 @@ diff -ruN a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c b/drivers/net
  		return 0;
  	}
  	bus->chip = bus_pub->devid;
-@@ -1552,6 +1594,7 @@
+@@ -1561,6 +1603,7 @@ static const struct usb_device_id brcmf_usb_devid_table[] = {
  	/* special entry for device with firmware loaded and running */
  	BRCMF_USB_DEVICE(BRCM_USB_BCMFW_DEVICE_ID),
  	CYPRESS_USB_DEVICE(BRCM_USB_BCMFW_DEVICE_ID),

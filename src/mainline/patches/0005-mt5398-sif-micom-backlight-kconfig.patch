@@ -1,7 +1,8 @@
-diff -ruN a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+diff --git a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
+index d7b8950..29f7857 100644
 --- a/drivers/i2c/busses/Kconfig
 +++ b/drivers/i2c/busses/Kconfig
-@@ -884,6 +884,14 @@
+@@ -923,6 +923,14 @@ config I2C_MT7621
  	  Say Y here to include support for I2C controller in the
  	  MediaTek MT7621/MT7628 SoCs.
  
@@ -16,10 +17,11 @@ diff -ruN a/drivers/i2c/busses/Kconfig b/drivers/i2c/busses/Kconfig
  config I2C_MV64XXX
  	tristate "Marvell mv64xxx I2C Controller"
  	depends on PLAT_ORION || ARCH_SUNXI || ARCH_MVEBU || COMPILE_TEST
-diff -ruN a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+diff --git a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
+index 3755c54..e302d7b 100644
 --- a/drivers/i2c/busses/Makefile
 +++ b/drivers/i2c/busses/Makefile
-@@ -85,6 +85,7 @@
+@@ -86,6 +86,7 @@ obj-$(CONFIG_I2C_MICROCHIP_CORE)	+= i2c-microchip-corei2c.o
  obj-$(CONFIG_I2C_MPC)		+= i2c-mpc.o
  obj-$(CONFIG_I2C_MT65XX)	+= i2c-mt65xx.o
  obj-$(CONFIG_I2C_MT7621)	+= i2c-mt7621.o
@@ -27,10 +29,11 @@ diff -ruN a/drivers/i2c/busses/Makefile b/drivers/i2c/busses/Makefile
  obj-$(CONFIG_I2C_MV64XXX)	+= i2c-mv64xxx.o
  obj-$(CONFIG_I2C_MXS)		+= i2c-mxs.o
  obj-$(CONFIG_I2C_NOMADIK)	+= i2c-nomadik.o
-diff -ruN a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
+diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
+index dbf4ca2..16174b7 100644
 --- a/drivers/video/backlight/Kconfig
 +++ b/drivers/video/backlight/Kconfig
-@@ -464,6 +464,13 @@
+@@ -503,6 +503,13 @@ config BACKLIGHT_LV5207LP
  	help
  	  If you have a Sanyo LV5207LP say Y to enable the backlight driver.
  
@@ -44,10 +47,11 @@ diff -ruN a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
  config BACKLIGHT_BD6107
  	tristate "Rohm BD6107 Backlight"
  	depends on I2C
-diff -ruN a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
+diff --git a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
+index 3446971..df91073 100644
 --- a/drivers/video/backlight/Makefile
 +++ b/drivers/video/backlight/Makefile
-@@ -39,6 +39,7 @@
+@@ -42,6 +42,7 @@ obj-$(CONFIG_BACKLIGHT_KTZ8866)		+= ktz8866.o
  obj-$(CONFIG_BACKLIGHT_LM3509)		+= lm3509_bl.o
  obj-$(CONFIG_BACKLIGHT_LM3533)		+= lm3533_bl.o
  obj-$(CONFIG_BACKLIGHT_LM3630A)		+= lm3630a_bl.o

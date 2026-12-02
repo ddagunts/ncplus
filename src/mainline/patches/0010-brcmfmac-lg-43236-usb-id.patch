@@ -1,7 +1,8 @@
-diff -ruN a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
---- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c	2026-11-30 20:31:36.674158667 -0500
-+++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c	2026-11-30 20:31:36.770159211 -0500
-@@ -1548,6 +1548,7 @@
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
+index b41949a..97242f7 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c
+@@ -1557,6 +1557,7 @@ static const struct usb_device_id brcmf_usb_devid_table[] = {
  	LINKSYS_USB_DEVICE(BRCM_USB_43235_LINKSYS_DEVICE_ID),
  	CYPRESS_USB_DEVICE(CY_USB_4373_DEVICE_ID),
  	{ USB_DEVICE(BRCM_USB_VENDOR_ID_LG, BRCM_USB_43242_LG_DEVICE_ID) },
@@ -9,10 +10,11 @@ diff -ruN a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/usb.c b/drivers/net
  	/* special entry for device with firmware loaded and running */
  	BRCMF_USB_DEVICE(BRCM_USB_BCMFW_DEVICE_ID),
  	CYPRESS_USB_DEVICE(BRCM_USB_BCMFW_DEVICE_ID),
-diff -ruN a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
---- a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h	2026-11-30 20:31:36.654158553 -0500
-+++ b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h	2026-11-30 20:31:36.718158916 -0500
-@@ -66,6 +66,7 @@
+diff --git a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
+index df3b67b..3633422 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
++++ b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
+@@ -67,6 +67,7 @@
  #define BRCM_USB_43236_DEVICE_ID	0xbd17
  #define BRCM_USB_43242_DEVICE_ID	0xbd1f
  #define BRCM_USB_43242_LG_DEVICE_ID	0x3101

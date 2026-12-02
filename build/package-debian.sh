@@ -18,6 +18,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 TOP=$PWD
+. "$TOP/src/mainline/kernel.env"	# KV: the mainline kernel's version
 MO=$TOP/third_party/mainline/out
 DIST=$TOP/dist
 S=$DIST/netcast-debian
@@ -63,13 +64,14 @@ echo "$VERSION" > "$P/VERSION"
 
 # --- licences, and the source of every binary ---
 cp "$TOP/LICENSE" "$P/LICENSES/ncplus-MIT.txt"
-L=$TOP/third_party/mainline/linux-6.12.119
+L=$TOP/third_party/mainline/linux-$KV
 cat "$L/COPYING" "$L/LICENSES/preferred/GPL-2.0" "$L/LICENSES/exceptions/Linux-syscall-note" \
 	> "$P/LICENSES/Linux-GPL-2.0.txt"
 cp "$TOP/build/busybox-1.36.1/LICENSE" "$P/LICENSES/BusyBox-GPL-2.0.txt"
 cp /usr/share/common-licenses/LGPL-2.1 "$P/LICENSES/glibc-LGPL-2.1.txt"
 cp "$TOP/third_party/mainline/firmware/wireless-regdb-LICENSE" "$P/LICENSES/wireless-regdb-ISC.txt"
-cat "$TOP/third_party/sgx-km/MIT-COPYING" > "$P/LICENSES/PowerVR-DDK-kernel-MIT.txt"
+cat "$(ls -d "$TOP"/third_party/sgx-km "$TOP"/third_party/mainline/sgx-fresh 2>/dev/null | head -1)/MIT-COPYING" \
+	> "$P/LICENSES/PowerVR-DDK-kernel-MIT.txt"
 "$DEBUGFS" -R "cat /var/lib/dpkg/status" "$MO/debian.img" 2>/dev/null | python3 -I -c '
 import sys
 pkgs, cur = [], {}
@@ -91,7 +93,7 @@ for p in sorted(pkgs):
 cat > "$P/LICENSES/NOTICE.txt" <<EOF
 Source code for everything in this package: https://github.com/ddagunts/ncplus (version $VERSION).
 
-mainline/Image   Linux 6.12.119 (GPL-2.0, Linux-GPL-2.0.txt) from kernel.org, with this project's
+mainline/Image   Linux $KV (GPL-2.0, Linux-GPL-2.0.txt) from kernel.org, with this project's
                  MT5398 drivers (src/mainline/kernel/), patches (src/mainline/patches/) and config
                  (src/mainline/mt5398.config); built by third_party/build-mainline.sh. Its built-in
                  initramfs holds a static BusyBox 1.36.1 (GPL-2.0, BusyBox-GPL-2.0.txt) and
@@ -132,7 +134,7 @@ EOF
 cat > "$P/README.txt" <<'EOF'
 Debian for LG NetCast TVs (MediaTek MT5398)
 
-A complete, modern Linux system for the TV: Debian 13 "trixie" (armhf) on mainline Linux 6.12,
+A complete, modern Linux system for the TV: Debian 13 "trixie" (armhf) on mainline Linux @KV@,
 with an Xfce desktop on the TV panel. It is not LG's operating system with something added: while
 it runs, it replaces LG's system entirely (LG's kernel, drivers and programs are not running).
 
@@ -250,6 +252,7 @@ Tools for LG's system (in tools/, run over telnet)
 
 Source code and licences: LICENSES/NOTICE.txt.
 EOF
+sed -i "s/@KV@/$KV/" "$P/README.txt"
 
 # --- zip (plain files for FAT; debian.img is > 2 GB, so the archive is ZIP64) ---
 python3 -I - "$S" "$ZIP" <<'PY'

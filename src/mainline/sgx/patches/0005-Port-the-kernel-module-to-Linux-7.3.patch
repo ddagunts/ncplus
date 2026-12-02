@@ -1,0 +1,170 @@
+From 33dab507e40c8bcd15b27ce08156ef644ea71940 Mon Sep 17 00:00:00 2001
+From: Dmitry Dagunts <ddagunts@gmail.com>
+Date: Tue, 1 Dec 2026 12:31:58 -0500
+Subject: [PATCH] Port the kernel module to Linux 7.3
+
+Linux 7.x removed strncpy() (strscpy/strscpy_pad instead), pfn_t
+(vmf_insert_mixed() takes a plain pfn), from_timer() and del_timer_sync()
+(timer_container_of(), timer_delete_sync()) and in_irq() (in_hardirq()).
+---
+ services4/srvkm/env/linux/mmap.c      |  3 +--
+ services4/srvkm/env/linux/osfunc.c    |  8 ++++----
+ services4/srvkm/env/linux/pvr_debug.c | 20 ++++++++++----------
+ services4/srvkm/include/osfunc.h      |  2 +-
+ 4 files changed, 16 insertions(+), 17 deletions(-)
+
+diff --git a/services4/srvkm/env/linux/mmap.c b/services4/srvkm/env/linux/mmap.c
+index cd78d24..a254f1b 100644
+--- a/services4/srvkm/env/linux/mmap.c
++++ b/services4/srvkm/env/linux/mmap.c
+@@ -61,7 +61,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ #include <asm/page.h>
+ #include <asm/shmparam.h>
+ #include <asm/pgtable.h>
+-#include <linux/pfn_t.h>
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,22))
+ #include <linux/sched.h>
+ #include <asm/current.h>
+@@ -939,7 +938,7 @@ DoMapToUser(LinuxMemArea *psLinuxMemArea,
+ 		    if (bMixedMap)
+ 		    {
+ 			/* vm_insert_mixed() became vmf_insert_mixed() (Linux 4.17/5.x) */
+-			result = (vmf_insert_mixed(ps_vma, ulVMAPos, pfn_to_pfn_t(pfn)) == VM_FAULT_NOPAGE) ? 0 : -EFAULT;
++			result = (vmf_insert_mixed(ps_vma, ulVMAPos, pfn) == VM_FAULT_NOPAGE) ? 0 : -EFAULT;
+ 	                if(result != 0)
+ 	                {
+ 	                    PVR_DPF((PVR_DBG_ERROR,"%s: Error - vm_insert_mixed failed (%d)", __FUNCTION__, result));
+diff --git a/services4/srvkm/env/linux/osfunc.c b/services4/srvkm/env/linux/osfunc.c
+index 656bb56..e04a6cf 100644
+--- a/services4/srvkm/env/linux/osfunc.c
++++ b/services4/srvkm/env/linux/osfunc.c
+@@ -2706,7 +2706,7 @@ static void OSTimerCallbackBody(TIMER_CALLBACK_DATA *psTimerCBData)
+ ******************************************************************************/
+ static IMG_VOID OSTimerCallbackWrapper(struct timer_list *psTimer)
+ {
+-    TIMER_CALLBACK_DATA	*psTimerCBData = from_timer(psTimerCBData, psTimer, sTimer);
++    TIMER_CALLBACK_DATA	*psTimerCBData = timer_container_of(psTimerCBData, psTimer, sTimer);
+     
+ #if defined(PVR_LINUX_TIMERS_USING_WORKQUEUES) || defined(PVR_LINUX_TIMERS_USING_SHARED_WORKQUEUE)
+     int res;
+@@ -2918,7 +2918,7 @@ PVRSRV_ERROR OSDisableTimer (IMG_HANDLE hTimer)
+ #endif
+ 
+     /* remove timer */
+-    del_timer_sync(&psTimerCBData->sTimer);	
++    timer_delete_sync(&psTimerCBData->sTimer);	
+     
+ #if defined(PVR_LINUX_TIMERS_USING_WORKQUEUES)
+     /*
+@@ -2968,7 +2968,7 @@ PVRSRV_ERROR OSEventObjectCreateKM(const IMG_CHAR *pszName, PVRSRV_EVENTOBJECT *
+         if(pszName)
+         {
+             /* copy over the event object name */
+-            strncpy(psEventObject->szName, pszName, EVENTOBJNAME_MAXLENGTH);
++            strscpy_pad(psEventObject->szName, pszName, EVENTOBJNAME_MAXLENGTH);
+         }
+         else
+         {
+@@ -4564,7 +4564,7 @@ IMG_VOID OSTimeDestroy(IMG_PVOID pvData)
+ 
+ IMG_VOID OSGetCurrentProcessNameKM(IMG_CHAR *pszName, IMG_UINT32 ui32Size)
+ {
+-	strncpy(pszName, current->comm, MIN(ui32Size,TASK_COMM_LEN));
++	strscpy_pad(pszName, current->comm, ui32Size);
+ }
+ 
+ /* One time osfunc initialisation */
+diff --git a/services4/srvkm/env/linux/pvr_debug.c b/services4/srvkm/env/linux/pvr_debug.c
+index 0f5ce87..1053f01 100644
+--- a/services4/srvkm/env/linux/pvr_debug.c
++++ b/services4/srvkm/env/linux/pvr_debug.c
+@@ -218,7 +218,7 @@ IMG_VOID PVRSRVReleasePrintf(const IMG_CHAR *pszFormat, ...)
+ 	va_start(vaArgs, pszFormat);
+ 
+ 	GetBufferLock(&ulLockFlags);
+-	strncpy (pszBuf, "PVR_K: ", (ui32BufSiz -1));
++	strscpy(pszBuf, "PVR_K: ", ui32BufSiz);
+ 
+ 	if (VBAppend(pszBuf, ui32BufSiz, pszFormat, vaArgs))
+ 	{
+@@ -257,7 +257,7 @@ IMG_VOID PVRSRVTrace(const IMG_CHAR* pszFormat, ...)
+ 
+ 	GetBufferLock(&ulLockFlags);
+ 
+-	strncpy(pszBuf, "PVR: ", (ui32BufSiz -1));
++	strscpy(pszBuf, "PVR: ", ui32BufSiz);
+ 
+ 	if (VBAppend(pszBuf, ui32BufSiz, pszFormat, VArgs))
+ 	{
+@@ -342,39 +342,39 @@ IMG_VOID PVRSRVDebugPrintf	(
+ 			{
+ 				case DBGPRIV_FATAL:
+ 				{
+-					strncpy (pszBuf, "PVR_K:(Fatal): ", (ui32BufSiz -1));
++					strscpy(pszBuf, "PVR_K:(Fatal): ", ui32BufSiz);
+ 					break;
+ 				}
+ 				case DBGPRIV_ERROR:
+ 				{
+-					strncpy (pszBuf, "PVR_K:(Error): ", (ui32BufSiz -1));
++					strscpy(pszBuf, "PVR_K:(Error): ", ui32BufSiz);
+ 					break;
+ 				}
+ 				case DBGPRIV_WARNING:
+ 				{
+-					strncpy (pszBuf, "PVR_K:(Warning): ", (ui32BufSiz -1));
++					strscpy(pszBuf, "PVR_K:(Warning): ", ui32BufSiz);
+ 					break;
+ 				}
+ 				case DBGPRIV_MESSAGE:
+ 				{
+-					strncpy (pszBuf, "PVR_K:(Message): ", (ui32BufSiz -1));
++					strscpy(pszBuf, "PVR_K:(Message): ", ui32BufSiz);
+ 					break;
+ 				}
+ 				case DBGPRIV_VERBOSE:
+ 				{
+-					strncpy (pszBuf, "PVR_K:(Verbose): ", (ui32BufSiz -1));
++					strscpy(pszBuf, "PVR_K:(Verbose): ", ui32BufSiz);
+ 					break;
+ 				}
+ 				default:
+ 				{
+-					strncpy (pszBuf, "PVR_K:(Unknown message level)", (ui32BufSiz -1));
++					strscpy(pszBuf, "PVR_K:(Unknown message level)", ui32BufSiz);
+ 					break;
+ 				}
+ 			}
+ 		}
+ 		else
+ 		{
+-			strncpy (pszBuf, "PVR_K: ", (ui32BufSiz -1));
++			strscpy(pszBuf, "PVR_K: ", ui32BufSiz);
+ 		}
+ 
+ 		if (VBAppend(pszBuf, ui32BufSiz, pszFormat, vaArgs))
+@@ -399,7 +399,7 @@ IMG_VOID PVRSRVDebugPrintf	(
+ 
+ 				/* Try to find '/../' entries and remove it together with
+ 				   previous entry. Repeat unit all removed */
+-				strncpy(szFileNameRewrite, pszFileName,PVR_MAX_FILEPATH_LEN);
++				strscpy(szFileNameRewrite, pszFileName, PVR_MAX_FILEPATH_LEN);
+ 
+ 				if(strlen(szFileNameRewrite) == PVR_MAX_FILEPATH_LEN-1) {
+ 					IMG_CHAR szTruncateMassage[] = "FILENAME TRUNCATED";
+diff --git a/services4/srvkm/include/osfunc.h b/services4/srvkm/include/osfunc.h
+index d5d0c15..0575a31 100644
+--- a/services4/srvkm/include/osfunc.h
++++ b/services4/srvkm/include/osfunc.h
+@@ -716,7 +716,7 @@ static INLINE PVRSRV_ERROR OSReleasePhysPageAddr(IMG_HANDLE hOSWrapMem)
+ static inline IMG_BOOL OSInLISR(IMG_VOID unref__ *pvSysData)
+ {
+ 	PVR_UNREFERENCED_PARAMETER(pvSysData);
+-	return (in_irq()) ? IMG_TRUE : IMG_FALSE;
++	return (in_hardirq()) ? IMG_TRUE : IMG_FALSE;
+ }
+ 
+ static inline IMG_VOID OSWriteMemoryBarrier(IMG_VOID)
+-- 
+2.47.3
+

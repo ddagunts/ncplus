@@ -432,8 +432,7 @@ static int mixsnd_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	hrtimer_init(&ms->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
-	ms->timer.function = mixsnd_tick;
+	hrtimer_setup(&ms->timer, mixsnd_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
 
 	ret = snd_devm_card_new(dev, SNDRV_DEFAULT_IDX1, "MT5398", THIS_MODULE, 0, &ms->card);
 	if (ret)

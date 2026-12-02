@@ -2,7 +2,8 @@
 # Build pvrsrvkm.ko, the PowerVR SGX544 services kernel module (DDK 1.9), for the mainline
 # kernel on the MT5398 TV.
 #
-#   third_party/build-sgx.sh [KBUILD_DIR]     # default: third_party/mainline/linux-6.12.119/kbuild
+#   third_party/build-sgx.sh [KBUILD_DIR]     # default: third_party/mainline/linux-$KV/kbuild
+#                                             # (KV from src/mainline/kernel.env)
 #
 # Source: TI's open release of the 1.9 kernel module (tag TI_LINUX_OMAP_SGX_DDK_1.9_2253347,
 # Dual MIT/GPLv2), the closest open DDK to LG's 1.9@2291151. It is cloned into
@@ -20,17 +21,24 @@
 #         pvrtest.sh}: everything for <stick>/netcast/mainline/pvr/ except the TV's own
 #         libraries (fire.sh copies those) and debs/.
 # The kernel must have CONFIG_MODULES=y.
+# SGX_FRESH=1: build from a new clone (third_party/mainline/sgx-fresh, replaced each time) with
+# only the exported patches, not from the third_party/sgx-km work tree: checks that they apply.
 set -euo pipefail
 
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
 TAG=TI_LINUX_OMAP_SGX_DDK_1.9_2253347
 URL=https://git.ti.com/git/graphics/omap5-sgx-ddk-linux.git
 W="$TOP/third_party/sgx-km"
+if [ "${SGX_FRESH:-0}" = 1 ]; then
+	W="$TOP/third_party/mainline/sgx-fresh"
+	rm -rf "$W"
+fi
 SG="$TOP/src/mainline/sgx"
-SRC="$TOP/third_party/mainline/linux-6.12.119"
+. "$TOP/src/mainline/kernel.env"
+SRC="$TOP/third_party/mainline/linux-$KV"
 KB="${1:-$SRC/kbuild}"
 OUT="$TOP/third_party/mainline/out/sgx"
-TC="$TOP/third_party/kernel/armv7-eabihf--glibc--stable-2018.11-1/bin/arm-linux-"
+TC="$TOP/third_party/mainline/toolchain/$BOOTLIN/bin/arm-linux-"
 
 grep -qx 'CONFIG_MODULES=y' "$KB/.config" || { echo "$KB: kernel needs CONFIG_MODULES=y" >&2; exit 1; }
 
@@ -39,7 +47,7 @@ if [ ! -d "$W/.git" ]; then
 	git -C "$W" checkout -q -b netcast
 	shopt -s nullglob
 	p=("$SG"/patches/*.patch)
-	[ ${#p[@]} = 0 ] || git -C "$W" am -q "${p[@]}"
+	[ ${#p[@]} = 0 ] || git -C "$W" -c user.name=netcast -c user.email=netcast@localhost am -q "${p[@]}"
 fi
 
 cp "$SG/Kbuild" "$SG/config_kernel.h" "$W/"

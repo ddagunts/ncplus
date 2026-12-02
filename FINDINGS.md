@@ -846,7 +846,7 @@ Cause unknown (btmon not used: it would record keystrokes).
 - The Bluetooth stack is built as loadable modules, not into the Image: `bluetooth`, `btusb` (+ `btbcm`, `btrtl`,
   `btintel`, `btmtk`), `hidp` (classic BR/EDR keyboards), `uhid` (BLE/HOGP keyboards through bluetoothd),
   `ecdh_generic`/`ecc`, and AF_ALG for bluetoothd. `build-mainline.sh` runs `modules_install` into
-  `out/modules/lib/modules/6.12.119/` (stripped, 1.1 MB, with `modules.dep`/`modules.alias`). `build-debian.sh` copies
+  `out/modules/lib/modules/<version>/` (stripped, 1.1 MB, with `modules.dep`/`modules.alias`). `build-debian.sh` copies
   that into the image's `/usr/lib/modules`, so udev autoloads `btusb` when a USB adapter appears and `modprobe` works.
 - Debian: `bluez` (`bluetoothctl`) + `blueman` (panel applet for pairing). No TV-internal Bluetooth adapter has
   been seen under mainline (USB ports: stick, Ethernet, LG Wi-Fi 043e:3005, port 1 empty), but a USB dongle works.

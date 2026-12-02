@@ -171,8 +171,8 @@ static int __init bim_of_init(struct device_node *node, struct device_node *pare
 		writel_relaxed(~0U, bim->base + bim_banks[i].clr);
 	}
 
-	domain = irq_domain_add_hierarchy(domain_parent, 0, BIM_NR_IRQS, node,
-					  &bim_domain_ops, bim);
+	domain = irq_domain_create_hierarchy(domain_parent, 0, BIM_NR_IRQS,
+					     of_fwnode_handle(node), &bim_domain_ops, bim);
 	if (!domain) {
 		iounmap(bim->base);
 		kfree(bim);

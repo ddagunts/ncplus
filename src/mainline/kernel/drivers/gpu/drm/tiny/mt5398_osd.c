@@ -41,6 +41,7 @@
  * after the event always makes the next frame.
  */
 
+#include <linux/aperture.h>
 #include <linux/backlight.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -52,10 +53,9 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 
-#include <drm/drm_aperture.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
-#include <drm/drm_client_setup.h>
+#include <drm/clients/drm_client_setup.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_crtc_helper.h>
@@ -70,6 +70,7 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_plane.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
@@ -360,7 +361,7 @@ static enum hrtimer_restart osd_latch_poll(struct hrtimer *t)
 
 /* Plane */
 
-static int osd_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_state *state)
+static int osd_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *cs = NULL;
@@ -386,7 +387,7 @@ static int osd_plane_atomic_check(struct drm_plane *plane, struct drm_atomic_sta
 	return 0;
 }
 
-static void osd_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_state *state)
+static void osd_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	struct mt5398_osd *osd = to_osd(plane->dev);
 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
@@ -414,7 +415,7 @@ static void osd_plane_atomic_update(struct drm_plane *plane, struct drm_atomic_s
 	spin_unlock_irqrestore(&osd->drm.event_lock, flags);
 }
 
-static void osd_plane_atomic_disable(struct drm_plane *plane, struct drm_atomic_state *state)
+static void osd_plane_atomic_disable(struct drm_plane *plane, struct drm_atomic_commit *state)
 {
 	osd_plane_enable(to_osd(plane->dev), false);
 }
@@ -499,13 +500,13 @@ static enum drm_mode_status osd_crtc_mode_valid(struct drm_crtc *crtc,
 	return mode->hdisplay == OSD_W && mode->vdisplay == OSD_H ? MODE_OK : MODE_BAD;
 }
 
-static void osd_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_state *state)
+static void osd_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	drm_crtc_vblank_on(crtc);
 	backlight_enable(to_osd(crtc->dev)->backlight);
 }
 
-static void osd_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_state *state)
+static void osd_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct mt5398_osd *osd = to_osd(crtc->dev);
 
@@ -530,7 +531,7 @@ static void osd_crtc_atomic_disable(struct drm_crtc *crtc, struct drm_atomic_sta
 	spin_unlock_irq(&crtc->dev->event_lock);
 }
 
-static void osd_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_state *state)
+static void osd_crtc_atomic_flush(struct drm_crtc *crtc, struct drm_atomic_commit *state)
 {
 	struct mt5398_osd *osd = to_osd(crtc->dev);
 	struct drm_pending_vblank_event *event = crtc->state->event;
@@ -608,7 +609,6 @@ static const struct drm_driver osd_driver = {
 	DRM_FBDEV_DMA_DRIVER_OPS,
 	.name = DRIVER_NAME,
 	.desc = "MediaTek MT5398 OSD",
-	.date = "20261123",
 	.major = 1,
 	.minor = 0,
 };
@@ -837,10 +837,8 @@ static int osd_probe(struct platform_device *pdev)
 	osd_raster_init(osd, pdev);
 	frame_ns = div_u64((u64)osd->mode.htotal * osd->mode.vtotal * 1000000, osd->mode.clock);
 	osd->period = ns_to_ktime(frame_ns);
-	hrtimer_init(&osd->vblank_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	osd->vblank_timer.function = osd_vblank_tick;
-	hrtimer_init(&osd->latch_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	osd->latch_timer.function = osd_latch_poll;
+	hrtimer_setup(&osd->vblank_timer, osd_vblank_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	hrtimer_setup(&osd->latch_timer, osd_latch_poll, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	ret = drmm_add_action_or_reset(&osd->drm, osd_timer_fini, osd);
 	if (ret)
 		return ret;
@@ -850,7 +848,7 @@ static int osd_probe(struct platform_device *pdev)
 		return ret;
 
 	/* simplefb on the same plane: unregister it, fbcon moves to our fbdev. */
-	ret = drm_aperture_remove_framebuffers(&osd_driver);
+	ret = aperture_remove_all_conflicting_devices(osd_driver.name);
 	if (ret)
 		return ret;
 

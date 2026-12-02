@@ -4,36 +4,53 @@
 #
 #   third_party/build-mainline.sh          # download if needed, configure, build
 #   third_party/build-mainline.sh config   # reconfigure only
+#   third_party/build-mainline.sh fetch    # only download the toolchain and kernel source
+# NETCAST_KV=<version> overrides KV from kernel.env (e.g. to fetch a newer release).
 #
-# Inputs : src/mainline/{mt5398.config, mt5398-lg-netcast.dts, initramfs/init}
+# Inputs : src/mainline/kernel.env (kernel version KV, toolchain)
+#          src/mainline/{mt5398.config, mt5398-lg-netcast.dts, initramfs/init}
 #          src/mainline/kernel/ (new drivers, copied over the tree), src/mainline/patches/
 #          build/kinitramfs/bin/busybox (static ARM busybox; copied from build/build-image.sh's build if missing)
 #          third_party/mainline/firmware/ (downloaded: built into the Image, EXTRA_FIRMWARE)
 # Outputs: third_party/mainline/out/{Image, mt5398-lg-netcast.dtb, config, modules/, firmware/}
 set -euo pipefail
 
-KV=6.12.119
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
+. "$TOP/src/mainline/kernel.env"
+KV=${NETCAST_KV:-$KV}
 M="$TOP/third_party/mainline"
 SRC="$M/linux-$KV"
 OUT="$M/out"
-# inside the source tree: the kernel then records relative paths (GCC 7 can't remap __FILE__), so the
-# Image doesn't carry the builder's home directory
+# inside the source tree: the kernel then records relative paths, so the Image doesn't carry the
+# builder's home directory
 KB="$SRC/kbuild"
 export KBUILD_BUILD_USER=netcast KBUILD_BUILD_HOST=netcast
-TC="$TOP/third_party/kernel/armv7-eabihf--glibc--stable-2018.11-1/bin/arm-linux-"
+TC="$M/toolchain/$BOOTLIN/bin/arm-linux-"
 BUSYBOX="$TOP/build/kinitramfs/bin/busybox"
 MS="$TOP/src/mainline"
 
 mkdir -p "$M" "$OUT"
+# The cross toolchain (Bootlin, pinned by hash)
+if [ ! -x "${TC}gcc" ]; then
+	mkdir -p "$M/toolchain"
+	( cd "$M/toolchain"
+	  curl -sSfL --retry 3 -o "$BOOTLIN.tar.xz.part" \
+		"https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/$BOOTLIN.tar.xz"
+	  echo "$BOOTLIN_SHA256  $BOOTLIN.tar.xz.part" | sha256sum -c --quiet -
+	  tar xJf "$BOOTLIN.tar.xz.part"
+	  rm "$BOOTLIN.tar.xz.part" )
+fi
+# kernel.org tarball, checked against its sha256sums
 if [ ! -d "$SRC" ]; then
 	( cd "$M"
-	  curl -sSfLO "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KV.tar.xz"
-	  curl -sSfL https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc \
-		| grep " linux-$KV.tar.xz\$" > "linux-$KV.sha256"
+	  D="https://cdn.kernel.org/pub/linux/kernel/v${KV%%.*}.x"
+	  curl -sSfLO --retry 3 "$D/linux-$KV.tar.xz"
+	  curl -sSfL --retry 3 "$D/sha256sums.asc" | grep " linux-$KV.tar.xz\$" > "linux-$KV.sha256"
 	  sha256sum -c "linux-$KV.sha256"
-	  tar xf "linux-$KV.tar.xz" )
+	  tar xf "linux-$KV.tar.xz"
+	  rm "linux-$KV.tar.xz" )
 fi
+[ "${1:-}" = fetch ] && exit 0
 # Firmware built into the Image (CONFIG_EXTRA_FIRMWARE): the carl9170 USB Wi-Fi firmware
 # (GPL-2.0+, source: carl9170fw) from linux-firmware, and wireless-regdb's signed regulatory
 # database (ISC). Pinned by hash.

@@ -1,6 +1,6 @@
 # ncplus
 
-Mainline Linux 6.12 and Debian 13 on LG NetCast smart TVs from 2013-2014 (MediaTek MT5398).
+Mainline Linux 7.3 and Debian 13 on LG NetCast smart TVs from 2013-2014 (MediaTek MT5398).
 
 ![Debian 13 with the Xfce desktop on an LG NetCast TV](docs/media/debian-on-lg-netcast.jpg)
 
@@ -9,7 +9,7 @@ and glibc 2.12. This project runs a stock Debian armhf on them, with Xfce, Firef
 panel. Its own drivers cover the display, USB host, sound, interrupt controller, second CPU and
 watchdog.
 
-Also here: [3D on the SGX544](#gpu), IMG's kernel driver ported to Linux 6.12 with OpenGL ES 2 on the panel.
+Also here: [3D on the SGX544](#gpu), IMG's kernel driver ported to Linux 7.3 with OpenGL ES 2 on the panel.
 
 > These TVs are easy to brick, permanently. Only boot another kernel on a TV where the
 > [preflight check](#safety) passes, and read [Safety](#safety) first. No warranty, and no
@@ -263,7 +263,7 @@ NETCAST_HZ=50 nohup sh .../fire.sh go >/dev/null 2>&1 &      # or NETCAST_HZ=kee
 
 ## How it boots
 
-LG's system starts normally, and its running kernel then hands over to Linux 6.12. LG built it without
+LG's system starts normally, and its running kernel then hands over to Linux 7.3. LG built it without
 kexec, so `nckexec` ([source](src/kmod/nckexec.c)) brings its own as a loadable module. Most of the work is
 stopping the hardware cleanly first.
 
@@ -350,7 +350,7 @@ The register-level detail is in [FINDINGS.md](FINDINGS.md) and [docs/sgx544.md](
 flip them on the panel without tearing. The Xfce desktop doesn't use it.
 
 No open driver supports this core yet, so this uses IMG's. The kernel module is TI's release of DDK 1.9
-(MIT/GPL-2.0), changed until every shared structure and ioctl matched LG's build, and ported to 6.12. The
+(MIT/GPL-2.0), changed until every shared structure and ioctl matched LG's build, and ported to 7.3. The
 OpenGL ES libraries are the TV's own. `fire.sh` copies them from the TV to the stick, and they are never
 shipped here.
 
@@ -426,7 +426,7 @@ toolchain from [Building ncplus](docs/ncplus.md#building-ncplus).
 
 ```sh
 third_party/build-deps.sh kmod                # Bootlin toolchain, LG's GPL kernel source, nckexec.ko
-third_party/build-mainline.sh                 # Linux 6.12.119 + MT5398 drivers
+third_party/build-mainline.sh                 # Linux (src/mainline/kernel.env) + MT5398 drivers
 src/mainline/gst/build.sh                     # netcastsink (GStreamer sink for the video plane)
 src/mainline/gst/build-v4l2codecs.sh          # GStreamer's hardware decoder plugin, with fixes
 TMPDIR=/var/tmp third_party/build-debian.sh   # Debian 13 root image
@@ -434,6 +434,9 @@ third_party/build-sgx.sh                      # GPU module and tests
 make -C src                                   # tools for LG's system
 build/package-debian.sh                       # -> dist/netcast-debian.zip
 ```
+
+The kernel version and its toolchain (Bootlin GCC 15, downloaded by `build-mainline.sh`) are set in
+`src/mainline/kernel.env`.
 
 ## ncplus on LG's own system
 

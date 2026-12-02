@@ -7,9 +7,11 @@ with a highmem page, an oops when the sum runs past the page (offset 0x800: mt53
 faulting at the start of the next, unmapped page). urb->actual_length is 0 here (a retry has a
 non-NULL buf), so it goes too. Later packets (musb_host_tx) already use sg_miter.addr as it is.
 
+diff --git a/drivers/usb/musb/musb_host.c b/drivers/usb/musb/musb_host.c
+index 31b0612..6f78fd9 100644
 --- a/drivers/usb/musb/musb_host.c
 +++ b/drivers/usb/musb/musb_host.c
-@@ -821,8 +821,7 @@
+@@ -821,8 +821,7 @@ static void musb_ep_program(struct musb *musb, u8 epnum,
  					sg_miter_stop(&qh->sg_miter);
  					goto finish;
  				}
