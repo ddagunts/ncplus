@@ -5,8 +5,8 @@
 # addresses, with colons). The keys are no more exposed there than inside debian.img.
 #   restore  before bluetoothd (netcast-btstate.service): adds what the image lacks and keeps
 #            what it has, so a fresh image gets the pairings and a running one loses nothing
-#   save     when bluetoothd has stopped (shutdown) and every few minutes
-#            (netcast-btstate-save.timer); the stick is written only when something changed
+#   save     at shutdown, once bluetoothd has stopped; the stick is written only when something
+#            changed
 a=/mnt/stick/bluetooth.tar
 d=/var/lib/bluetooth
 ok=/run/netcast-btstate.restored

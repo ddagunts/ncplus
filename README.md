@@ -207,8 +207,9 @@ recipes. Remove the `#` in front of the lines you want and fill in your own name
   code has to be paired once from the Bluetooth icon in the panel.
 
 Paired Bluetooth devices are kept in `bluetooth.tar` at the root of the stick, so they stay paired after an
-update. Debian saves it every few minutes and at shutdown, when the pairings changed, and restores it before
-Bluetooth starts. It holds the pairing keys. Delete it to start from a fresh image's empty list.
+update. Debian saves it at shutdown, when the pairings changed, and restores it at power-on before Bluetooth
+starts. A pairing made since power-on is lost if the TV loses power without shutting down. It holds the pairing
+keys. Delete it to start from a fresh image's empty list.
 
 The script starts once the network, Bluetooth and sound services have started. The network itself may not
 be up yet, so the recipes wait for it. Nothing waits for the script, and it can take as long as it needs. Put
