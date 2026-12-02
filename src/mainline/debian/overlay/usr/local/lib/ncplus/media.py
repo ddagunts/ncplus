@@ -34,7 +34,14 @@ import gi
 gi.require_version('Gdk', '3.0')
 gi.require_version('Gtk', '3.0')
 gi.require_version('Gst', '1.0')
-from gi.repository import Gdk, Gio, GLib, Gst, Gtk, Pango  # noqa: E402
+gi.require_version('GstVideo', '1.0')
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gst, GstVideo, Gtk, Pango  # noqa: E402
+try:
+	gi.require_version('GdkX11', '3.0')
+	from gi.repository import GdkX11  # noqa: E402,F401	(Gdk.Window.get_xid)
+except (ValueError, ImportError):
+	GdkX11 = None
 
 CONF = os.environ.get('NCPLUS_MEDIA_CONF', '/run/ncplus-media.conf')
 RCLOCAL = '/mnt/stick/rc.local'
@@ -44,6 +51,14 @@ STATE = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/
 		     'ncplus', 'media-state')
 SCREEN_TIMES = [0, 5, 10, 15, 30]	# screen timer choices, minutes without a key (0: off)
 PEEK = 30			# a dark screen lights for this many seconds when the song changes
+LOG = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'),
+		   'ncplus', 'media.log')
+ART = 440			# album art, pixels square
+IMAGE_EXT = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'}
+ART_NAMES = ('cover', 'folder', 'front', 'albumart', 'album')	# preferred, in this order
+SPECTRUM_BANDS = 256		# the spectrum element's bands, grouped into VIZ_BARS
+VIZ_BARS = 40
+NO_PICTURE_AFTER = 8		# s of movie with no frame shown: say why and stop
 EXIT_REMOTE = 3		# a second copy handed over to the running one: the wrapper leaves things be
 
 AUDIO_EXT = {'mp3', 'flac', 'ogg', 'oga', 'opus', 'm4a', 'm4b', 'aac', 'wav', 'wma', 'ape', 'mka',
@@ -82,6 +97,7 @@ ACTIONS = {
 
 CSS = b"""
 window, .page { background-color: #0d1117; color: #e6edf3; }
+scrolledwindow, viewport { background-color: transparent; border: none; }
 * { font-family: "DejaVu Sans"; }
 .header { padding: 36px 72px 12px 72px; }
 .title { font-size: 40px; font-weight: bold; }
@@ -98,12 +114,13 @@ list row:focus .icon, list row:focus .dim { color: #ffffff; }
 .other { color: #8b949e; }
 list row:focus .other { color: #ffffff; }
 .empty { font-size: 30px; color: #8b949e; padding: 40px 72px; }
-.np-title { font-size: 60px; font-weight: bold; }
+.np-title { font-size: 54px; font-weight: bold; }
 .np-artist { font-size: 40px; color: #c9d1d9; }
 .np-album { font-size: 32px; color: #9aa4ae; }
 .np-time { font-size: 32px; color: #c9d1d9; }
 .np-state { font-size: 32px; color: #e0b03a; font-weight: bold; }
-.np-detail { font-size: 24px; color: #8b949e; }
+.np-detail { font-size: 22px; color: #8b949e; }
+.mv-status { font-size: 28px; color: #9aa4ae; padding: 8px 0; }
 .hint { font-size: 26px; color: #8b949e; }
 progressbar trough { min-height: 14px; border-radius: 7px; background-color: #30363d; border: none; }
 progressbar progress { min-height: 14px; border-radius: 7px; background-color: #2f81f7; border: none; }
@@ -124,6 +141,178 @@ progressbar progress { min-height: 14px; border-radius: 7px; background-color: #
 
 def log(*a):
 	print('ncplus-media:', *a, file=sys.stderr, flush=True)
+	try:
+		os.makedirs(os.path.dirname(LOG), exist_ok=True)
+		with open(LOG, 'a', encoding='utf-8', errors='replace') as f:
+			print(time.strftime('%Y-%m-%d %H:%M:%S'), *a, file=f)
+	except OSError:
+		pass
+
+
+def start_log():
+	"""A fresh ~/.cache/ncplus/media.log when the old one has grown."""
+	try:
+		os.makedirs(os.path.dirname(LOG), exist_ok=True)
+		if os.path.getsize(LOG) > 512 * 1024:
+			os.replace(LOG, LOG + '.old')
+	except OSError:
+		pass
+
+
+def gst_iter(it):
+	"""The objects of a Gst.Iterator."""
+	out = []
+	while it is not None:
+		res, val = it.next()
+		if res == Gst.IteratorResult.OK:
+			out.append(val.get_value() if isinstance(val, GObject.Value) else val)
+		elif res == Gst.IteratorResult.RESYNC:
+			it.resync()
+			out = []
+		else:
+			break
+	return out
+
+
+def folder_art(folder):
+	"""The picture file of an album's folder: cover.jpg, folder.jpg, ... or any picture in it."""
+	try:
+		names = [n for n in os.listdir(folder) if not n.startswith('.') and
+			 n.rsplit('.', 1)[-1].lower() in IMAGE_EXT and '.' in n]
+	except OSError:
+		return None
+	if not names:
+		return None
+
+	def rank(n):
+		stem = n.rsplit('.', 1)[0].casefold()
+		for i, want in enumerate(ART_NAMES):
+			if stem == want or stem.startswith(want):
+				return (i, natural_key(n))
+		if 'cover' in stem or 'front' in stem:
+			return (len(ART_NAMES), natural_key(n))
+		return (len(ART_NAMES) + 1, natural_key(n))
+	return os.path.join(folder, min(names, key=rank))
+
+
+def pixbuf_from_file(path, size=ART):
+	try:
+		return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
+	except GLib.Error as e:
+		log('album art %s: %s' % (ui(path), e.message))
+		return None
+
+
+def pixbuf_from_sample(sample, size=ART):
+	"""A picture in the file's tags (GStreamer image sample)."""
+	try:
+		buf = sample.get_buffer()
+		data = buf.extract_dup(0, buf.get_size())
+		loader = GdkPixbuf.PixbufLoader()
+
+		def prepared(ld, w, h):
+			k = min(1.0, size / max(w, h, 1))
+			ld.set_size(max(1, int(w * k)), max(1, int(h * k)))
+		loader.connect('size-prepared', prepared)
+		loader.write(data)
+		loader.close()
+		return loader.get_pixbuf()
+	except (GLib.Error, TypeError, AttributeError) as e:
+		log('album art in tags:', e)
+		return None
+
+
+def rounded(cr, x, y, w, h, r):
+	cr.new_sub_path()
+	cr.arc(x + w - r, y + r, r, -1.5708, 0)
+	cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+	cr.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+	cr.arc(x + r, y + r, r, 3.1416, 4.7124)
+	cr.close_path()
+
+
+class ArtView(Gtk.DrawingArea):
+	"""The album's picture, or a placeholder."""
+
+	def __init__(self):
+		super().__init__()
+		self.pixbuf = None
+		self.set_size_request(ART, ART)
+		self.connect('draw', self.on_draw)
+
+	def set(self, pixbuf):
+		self.pixbuf = pixbuf
+		self.queue_draw()
+
+	def on_draw(self, w, cr):
+		a = self.get_allocation()
+		side = min(a.width, a.height)
+		x, y = (a.width - side) / 2, (a.height - side) / 2
+		rounded(cr, x, y, side, side, 24)
+		cr.clip()
+		pb = self.pixbuf
+		if pb:
+			k = max(side / pb.get_width(), side / pb.get_height())	# fill the square
+			cr.translate(x + (side - pb.get_width() * k) / 2, y + (side - pb.get_height() * k) / 2)
+			cr.scale(k, k)
+			Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
+			cr.paint()
+			return False
+		cr.set_source_rgb(0.12, 0.16, 0.22)
+		cr.paint()
+		cr.set_source_rgba(0.6, 0.7, 0.8, 0.35)
+		cr.select_font_face('DejaVu Sans')
+		cr.set_font_size(side * 0.45)
+		ext = cr.text_extents('♫')
+		cr.move_to(x + (side - ext.width) / 2 - ext.x_bearing, y + (side - ext.height) / 2 - ext.y_bearing)
+		cr.show_text('♫')
+		return False
+
+
+class Visualizer(Gtk.DrawingArea):
+	"""Spectrum bars from GStreamer's spectrum element (SPECTRUM_BANDS linear bands, shown as
+	VIZ_BARS log-spaced bars)."""
+
+	def __init__(self):
+		super().__init__()
+		self.levels = [0.0] * VIZ_BARS
+		self.peaks = [0.0] * VIZ_BARS
+		lo, hi = 1, SPECTRUM_BANDS * 0.8	# ~ 86 Hz .. 17 kHz at 44.1 kHz
+		self.edges = [int(round(lo * (hi / lo) ** (i / VIZ_BARS))) for i in range(VIZ_BARS + 1)]
+		self.connect('draw', self.on_draw)
+
+	def feed(self, mags):
+		if len(mags) < SPECTRUM_BANDS:
+			return
+		for i in range(VIZ_BARS):
+			a = self.edges[i]
+			b = max(a + 1, self.edges[i + 1])
+			v = min(1.0, max(0.0, (max(mags[a:b]) + 72) / 62))
+			self.levels[i] = max(v, self.levels[i] * 0.8)
+			self.peaks[i] = max(self.levels[i], self.peaks[i] - 0.015)
+		self.queue_draw()
+
+	def clear(self):
+		self.levels = [0.0] * VIZ_BARS
+		self.peaks = [0.0] * VIZ_BARS
+		self.queue_draw()
+
+	def on_draw(self, w, cr):
+		a = self.get_allocation()
+		gap = 10
+		bw = (a.width - gap * (VIZ_BARS - 1)) / VIZ_BARS
+		h = a.height
+		for i, (v, pk) in enumerate(zip(self.levels, self.peaks)):
+			x = i * (bw + gap)
+			bh = max(6.0, v * (h - 10))
+			rounded(cr, x, h - bh, bw, bh, min(6, bw / 2))
+			cr.set_source_rgba(0.18 + 0.3 * v, 0.5 + 0.25 * v, 0.97, 0.55 + 0.45 * v)
+			cr.fill()
+			if pk > 0.02:
+				cr.rectangle(x, h - pk * (h - 10) - 8, bw, 4)
+				cr.set_source_rgba(0.85, 0.9, 1.0, 0.8)
+				cr.fill()
+		return False
 
 
 def natural_key(name):
@@ -247,14 +436,19 @@ class Player:
 		self.paused = False
 		self.active = False
 		self.tags = {}
+		self.art_sample = None		# a picture in the tags
+		self.xid = None			# the movie page's X window, for a sink that wants one
 		bus = self.pb.get_bus()
 		bus.add_signal_watch()
 		bus.connect('message', self.on_message)
+		bus.enable_sync_message_emission()
+		bus.connect('sync-message::element', self.on_sync_message)
 
 	def play(self, path, video):
 		self.pb.set_state(Gst.State.NULL)
 		self.video = video
 		self.tags = {}
+		self.art_sample = None
 		flags = os.environ.get('NCPLUS_MEDIA_FLAGS')
 		# video + audio only: no subtitle overlay, deinterlacer or colour balance, which would
 		# put a CPU conversion between the hardware decoder and the video plane
@@ -266,6 +460,15 @@ class Player:
 		else:
 			sink = Gst.ElementFactory.make('fakesink')
 		self.pb.set_property('video-sink', sink)
+		spec = None
+		if not video:			# the visualizer's input
+			spec = Gst.ElementFactory.make('spectrum')
+			if spec:
+				spec.set_property('bands', SPECTRUM_BANDS)
+				spec.set_property('interval', 66 * Gst.MSECOND)
+				spec.set_property('threshold', -80)
+				spec.set_property('post-messages', True)
+		self.pb.set_property('audio-filter', spec)
 		self.pb.set_property('uri', Gst.filename_to_uri(path))
 		self.paused = False
 		self.active = True
@@ -302,8 +505,63 @@ class Player:
 			t = min(t, max(0, dur - 2 * Gst.SECOND))
 		self.pb.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, t)
 
+	def on_sync_message(self, bus, msg):
+		"""A sink that draws in a window (netcastsink without the video plane: ximagesink)
+		draws in the movie page. Streaming thread."""
+		if self.xid and GstVideo.is_video_overlay_prepare_window_handle_message(msg):
+			GstVideo.VideoOverlay.set_window_handle(msg.src, self.xid)
+
+	def report(self):
+		"""What plays the movie, and how many frames reached the screen."""
+		r = {'decoders': [], 'sink': None, 'caps': None, 'rendered': None, 'dropped': None}
+		try:
+			self.fill_report(r)
+		except Exception as e:		# noqa: BLE001: only a diagnosis, never in the way
+			log('report:', repr(e))
+		return r
+
+	def fill_report(self, r):
+		for e in gst_iter(self.pb.iterate_recurse()):
+			f = e.get_factory() if isinstance(e, Gst.Element) else None
+			klass = (f.get_metadata('klass') or '') if f else ''
+			if 'Decoder' in klass and 'Video' in klass and 'Bin' not in klass:
+				r['decoders'].append(f.get_name())
+		vs = self.pb.get_property('video-sink')
+		sink = vs
+		if isinstance(vs, Gst.Bin):
+			sinks = gst_iter(vs.iterate_sinks())
+			sink = sinks[0] if sinks else vs
+		if sink is not None:
+			f = sink.get_factory()
+			r['sink'] = f.get_name() if f else sink.get_name()
+			pad = sink.get_static_pad('sink')
+			caps = pad.get_current_caps() if pad else None
+			if caps and caps.get_size():
+				st = caps.get_structure(0)
+				ok_w, w = st.get_int('width')
+				ok_h, h = st.get_int('height')
+				fmt = st.get_string('format')
+				r['caps'] = '%s %dx%d' % (fmt or st.get_name(), w, h) if ok_w and ok_h else st.to_string()
+			try:
+				stats = sink.get_property('stats')
+				ok, r['rendered'] = stats.get_uint64('rendered')
+				ok, r['dropped'] = stats.get_uint64('dropped')
+			except (TypeError, AttributeError):
+				pass
+		return r
+
 	def on_message(self, bus, msg):
 		t = msg.type
+		if t == Gst.MessageType.ELEMENT:
+			st = msg.get_structure()
+			if st is not None and st.get_name() == 'spectrum':
+				m = SPECTRUM_RE.search(st.to_string())
+				if m:
+					try:
+						self.app.on_spectrum([float(x) for x in m.group(1).split(',')])
+					except ValueError:
+						pass
+			return
 		if t == Gst.MessageType.EOS:
 			self.app.on_eos()
 		elif t == Gst.MessageType.ERROR:
@@ -317,8 +575,16 @@ class Player:
 				ok, v = (tl.get_uint(name) if name == 'bitrate' else tl.get_string(name))
 				if ok and v and name not in self.tags:
 					self.tags[name] = v
+			if self.art_sample is None and not self.video:
+				for name in ('image', 'preview-image'):
+					ok, sample = tl.get_sample(name)
+					if ok and sample:
+						self.art_sample = sample
+						break
 			self.app.on_tags()
 
+
+SPECTRUM_RE = re.compile(r'magnitude=\(float\)[{<]([^}>]*)[}>]')
 
 MPRIS_XML = """<node>
  <interface name="org.mpris.MediaPlayer2">
@@ -457,6 +723,10 @@ class MediaCenter(Gtk.Application):
 		self.peek_until = 0		# lit for a moment (the song changed): dark again then
 		self.last_active = time.monotonic()	# the last key, for the screen timer
 		self.state = load_state()
+		self.art_cache = {}		# folder -> its picture (pixbuf or None)
+		self.art_from_tags = False
+		self.movie_t0 = 0		# when the movie started, for the no-picture check
+		self.movie_checked = False
 		self.dpms_off = False
 		self.conf = load_conf()
 		self.backlight = Backlight()
@@ -479,6 +749,7 @@ class MediaCenter(Gtk.Application):
 			self.player = Player(self)
 			self.mpris = Mpris(self)
 			self.win.show_all()		# first: a hidden row can't take the focus
+			self.player.xid = self.video_xid()
 			if not os.environ.get('NCPLUS_MEDIA_WINDOW'):	# no mouse pointer over it
 				gw = self.win.get_window()
 				gw.set_cursor(Gdk.Cursor.new_for_display(gw.get_display(), Gdk.CursorType.BLANK_CURSOR))
@@ -531,8 +802,14 @@ class MediaCenter(Gtk.Application):
 		win.connect('key-press-event', self.on_key)
 		win.connect('delete-event', lambda *a: (self.quit_app(), True)[1])
 
+		# The window takes the screen's size, whatever its content asks for: no text can widen it
+		guard = Gtk.ScrolledWindow()
+		guard.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.EXTERNAL)
+		guard.set_shadow_type(Gtk.ShadowType.NONE)
+		win.add(guard)
 		overlay = Gtk.Overlay()
-		win.add(overlay)
+		guard.add(overlay)
+		guard.get_child().set_shadow_type(Gtk.ShadowType.NONE)
 		outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
 		outer.get_style_context().add_class('page')
 		overlay.add(outer)
@@ -556,6 +833,8 @@ class MediaCenter(Gtk.Application):
 
 		self.stack = Gtk.Stack()
 		self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
+		self.stack.set_hhomogeneous(False)
+		self.stack.set_vhomogeneous(False)
 		outer.pack_start(self.stack, True, True, 0)
 
 		self.home_list, sw = self.make_list(self.on_home_row)
@@ -580,6 +859,8 @@ class MediaCenter(Gtk.Application):
 			self.bar_buttons[colour] = (b, lab, rgb)
 
 		self.toast_label = Gtk.Label()
+		self.toast_label.set_line_wrap(True)
+		self.toast_label.set_max_width_chars(70)
 		self.toast_label.get_style_context().add_class('toast')
 		self.toast_label.set_halign(Gtk.Align.CENTER)
 		self.toast_label.set_valign(Gtk.Align.END)
@@ -604,47 +885,77 @@ class MediaCenter(Gtk.Application):
 		lab.set_justify(Gtk.Justification.CENTER)
 		if wrap:
 			lab.set_line_wrap(True)
-			lab.set_max_width_chars(48)
-		else:
-			lab.set_ellipsize(Pango.EllipsizeMode.END)
+			lab.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+		lab.set_ellipsize(Pango.EllipsizeMode.END)
+		lab.set_max_width_chars(20)	# natural width; it still takes all it is given
 		return lab
 
 	def build_playing(self):
-		box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-		box.set_valign(Gtk.Align.CENTER)
-		box.set_margin_start(160)
-		box.set_margin_end(160)
+		page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=28)
+		page.set_margin_start(120)
+		page.set_margin_end(120)
+		page.set_margin_top(8)
+		top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=64)
+		top.set_vexpand(True)
+		self.art = ArtView()
+		self.art.set_valign(Gtk.Align.CENTER)
+		top.pack_start(self.art, False, False, 0)
+		info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+		info.set_valign(Gtk.Align.CENTER)
+		info.set_hexpand(True)
 		self.np_state = self.label('np-state')
 		self.np_title = self.label('np-title', wrap=True)
+		self.np_title.set_lines(3)
 		self.np_artist = self.label('np-artist')
 		self.np_album = self.label('np-album')
 		self.np_progress = Gtk.ProgressBar()
-		self.np_progress.set_margin_top(24)
+		self.np_progress.set_margin_top(20)
 		self.np_time = self.label('np-time')
 		self.np_detail = self.label('np-detail', wrap=True)
+		self.np_detail.set_lines(4)
 		self.np_detail.set_no_show_all(True)
-		hint = self.label('hint', 'OK pause   ◀ ▶ seek   CH +/− or ⏪ ⏩ track   '
-				  'Back browse   Info details')
-		hint.set_margin_top(36)
 		for w in (self.np_state, self.np_title, self.np_artist, self.np_album, self.np_progress,
-			  self.np_time, self.np_detail, hint):
-			box.pack_start(w, False, False, 0)
-		return box
+			  self.np_time, self.np_detail):
+			if isinstance(w, Gtk.Label):
+				w.set_xalign(0)
+				w.set_justify(Gtk.Justification.LEFT)
+			info.pack_start(w, False, False, 0)
+		top.pack_start(info, True, True, 0)
+		page.pack_start(top, True, True, 0)
+		self.viz = Visualizer()
+		self.viz.set_size_request(-1, 150)
+		page.pack_start(self.viz, False, False, 0)
+		hint = self.label('hint', 'OK pause    ◀ ▶ seek    CH +/− or ◀◀ ▶▶ track    '
+				  'Back browse    Info details', wrap=True)
+		page.pack_start(hint, False, False, 0)
+		return page
 
 	def build_movie(self):
-		box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-		box.set_valign(Gtk.Align.CENTER)
-		box.set_margin_start(160)
-		box.set_margin_end(160)
-		self.mv_state = self.label('np-state')
-		self.mv_title = self.label('np-title', wrap=True)
-		self.mv_time = self.label('np-time')
-		hint = self.label('hint', 'OK pause   ◀ ▶ 10 s   ▲ ▼ 1 min   '
-				  '⏪ ⏩ 30 s   Back stop', wrap=True)
-		hint.set_margin_top(36)
-		for w in (self.mv_state, self.mv_title, self.mv_time, hint):
-			box.pack_start(w, False, False, 0)
+		"""The video plane shows the movie in place of the whole desktop. Without it, the sink
+		draws in video_area (an X window of its own)."""
+		box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+		self.video_area = Gtk.DrawingArea()
+		self.video_area.set_vexpand(True)
+		self.video_area.connect('draw', lambda w, cr: (cr.set_source_rgb(0, 0, 0), cr.paint(), False)[2])
+		box.pack_start(self.video_area, True, True, 0)
+		row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=32)
+		row.set_halign(Gtk.Align.CENTER)
+		self.mv_title = self.label('mv-status')
+		self.mv_state = self.label('mv-status')
+		self.mv_time = self.label('mv-status')
+		for w in (self.mv_title, self.mv_state, self.mv_time):
+			row.pack_start(w, False, False, 0)
+		box.pack_start(row, False, False, 0)
 		return box
+
+	def video_xid(self):
+		if GdkX11 is None:
+			return None
+		gw = self.video_area.get_window()
+		if gw is None or not hasattr(gw, 'get_xid'):
+			return None
+		gw.ensure_native()
+		return gw.get_xid()
 
 	def build_confirm(self):
 		box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=48)
@@ -692,7 +1003,7 @@ class MediaCenter(Gtk.Application):
 		for name, path in self.conf['folders']:
 			rows.append(row_box('▸', name, path))
 			self.home_items.append(('folder', (name, path)))
-		rows.append(row_box('⏻', 'Exit to desktop'))
+		rows.append(row_box('↩', 'Exit to desktop'))
 		self.home_items.append(('exit', None))
 		focus = 0
 		if self.root:
@@ -831,6 +1142,13 @@ class MediaCenter(Gtk.Application):
 		if not self.player.play(path, video=False):
 			self.toast("Can't play %s" % os.path.basename(path))
 		self.np_detail.set_text(ui(path))
+		self.art_from_tags = False
+		folder = os.path.dirname(path)
+		if folder not in self.art_cache:
+			f = folder_art(folder)
+			self.art_cache[folder] = pixbuf_from_file(f) if f else None
+		self.art.set(self.art_cache[folder])
+		self.viz.clear()
 		self.refresh_playing()
 		self.mpris.changed()
 		if self.dark:			# the song changed: show it for a moment
@@ -894,6 +1212,8 @@ class MediaCenter(Gtk.Application):
 			self.toast("Can't play %s" % os.path.basename(path))
 			return
 		self.set_dpms(False)
+		self.movie_t0 = time.monotonic()
+		self.movie_checked = False
 		self.title_label.set_text(self.now_name())
 		self.where.set_text(self.where_text(os.path.dirname(path)))
 		self.mv_title.set_text(self.now_name())
@@ -907,7 +1227,38 @@ class MediaCenter(Gtk.Application):
 		self.mv_state.set_text('Paused' if p.paused else 'Playing')
 		self.mv_time.set_text('%s  /  %s' % (fmt_time(p.position()), fmt_time(p.duration())))
 
+	def describe(self, r):
+		codec = self.player.tags.get('video-codec')
+		return 'video %s, %s, decoded by %s, shown by %s: %s frames shown, %s dropped' % (
+			codec or '?', r['caps'] or 'no picture format yet', ', '.join(r['decoders']) or 'nothing',
+			r['sink'] or '?', r['rendered'], r['dropped'])
+
+	def check_movie(self):
+		"""A few seconds in: did any frame reach the screen? If not, say why and stop, rather
+		than leaving a black screen."""
+		p = self.player
+		if self.movie_checked or not p.active or not p.video or p.paused:
+			return
+		pos = p.position() or 0
+		waited = time.monotonic() - self.movie_t0
+		if pos < NO_PICTURE_AFTER * Gst.SECOND and waited < 3 * NO_PICTURE_AFTER:
+			return
+		self.movie_checked = True
+		r = p.report()
+		log('movie %s: %s' % (ui(self.movie or ''), self.describe(r)))
+		if r['rendered'] == 0:
+			soft = [d for d in r['decoders'] if d.startswith('avdec_')]
+			why = ('It is decoded on the CPU (%s), which is too slow for it: only H.264 is '
+			       'decoded by the TV.' % soft[0]) if soft else 'No frame reached the screen.'
+			self.stop_movie()
+			self.back_to_browser()
+			self.toast('No picture from this movie (%s). %s  Details: %s' % (
+				self.player.tags.get('video-codec') or 'video', why,
+				LOG.replace(os.path.expanduser('~'), '~')), seconds=12)
+
 	def stop_movie(self):
+		if self.player.active and self.player.video:
+			log('movie stopped: %s' % self.describe(self.player.report()))
 		self.player.stop()
 		self.set_dpms(True)
 		self.last_active = time.monotonic()	# the screen timer starts again
@@ -960,7 +1311,17 @@ class MediaCenter(Gtk.Application):
 			self.mpris.changed()
 			self.refresh_playing()
 
+	def on_spectrum(self, mags):
+		if self.page == 'playing' and not self.dark and not self.player.paused:
+			self.viz.feed(mags)
+
 	def on_tags(self):
+		p = self.player
+		if p.art_sample is not None and not self.art_from_tags and not p.video:
+			self.art_from_tags = True
+			pb = pixbuf_from_sample(p.art_sample)
+			if pb:
+				self.art.set(pb)
 		if self.page == 'playing':
 			self.refresh_playing()
 
@@ -979,6 +1340,7 @@ class MediaCenter(Gtk.Application):
 			self.refresh_playing()
 		elif self.page == 'movie':
 			self.refresh_movie()
+			self.check_movie()
 		return True
 
 	def tick_clock(self):
@@ -1016,6 +1378,8 @@ class MediaCenter(Gtk.Application):
 		if key == 'info':
 			if self.page == 'playing':
 				self.np_detail.set_visible(not self.np_detail.get_visible())
+			elif self.page == 'movie' and self.player.active:
+				self.toast(self.describe(self.player.report()), seconds=8)
 			return True
 		if key in ('pause', 'playpause') or (key == 'play' and self.page in ('playing', 'movie')):
 			self.mpris_method('PlayPause' if key != 'pause' else 'Pause', ())
@@ -1142,6 +1506,8 @@ class MediaCenter(Gtk.Application):
 		elif method == 'Quit':
 			self.quit_app()
 		self.mpris.changed()
+		if p.paused or not p.active:
+			self.viz.clear()
 		if self.page == 'playing':
 			self.refresh_playing()
 		elif self.page == 'movie':
@@ -1242,14 +1608,14 @@ class MediaCenter(Gtk.Application):
 		self.wake()
 		self.quit()
 
-	def toast(self, text):
+	def toast(self, text, seconds=4):
 		text = ui(text)
 		log(text)
 		self.toast_label.set_text(text)
 		self.toast_label.show()
 		self.toast_id += 1
 		n = self.toast_id
-		GLib.timeout_add_seconds(4, lambda: (self.toast_id == n and self.toast_label.hide(), False)[1])
+		GLib.timeout_add_seconds(seconds, lambda: (self.toast_id == n and self.toast_label.hide(), False)[1])
 
 
 def wait_for_rclocal():
@@ -1270,6 +1636,7 @@ def main():
 			log('media_center off in rc.local: not starting')
 			return 0
 	Gst.init(None)
+	start_log()
 	return MediaCenter().run(sys.argv)
 
 

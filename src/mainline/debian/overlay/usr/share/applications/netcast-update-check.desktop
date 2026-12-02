@@ -3,6 +3,6 @@ Type=Application
 Name=Check for Updates
 Comment=Is a newer ncplus release out? Asks GitHub, and installs it if you say so
 Exec=netcast-update-check --wait
-Icon=system-software-update
+Icon=/usr/share/ncplus/icons/ncplus-update.svg
 Terminal=true
 Categories=System;

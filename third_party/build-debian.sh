@@ -107,6 +107,9 @@ MODS=$OUT/modules/lib/modules
 FWDIR=$OUT/firmware
 [ -f "$FWDIR/rtw88/rtw8822b_fw.bin" ] || { echo "missing $FWDIR/rtw88/rtw8822b_fw.bin: run third_party/build-mainline.sh first" >&2; exit 1; }
 
+# The desktop's default wallpaper (xfdesktop's built-in xfce-x.svg) is Xfce's dark one,
+# xfce-cp-dark.svg, so the desktop icons stand out: diverted below, before any login sets it.
+
 # what the overlay creates (sync-in keeps the host uid: chown it to root afterwards)
 OVL_PATHS=$(cd "$OVL" && find . -mindepth 1 | sed 's/^/"/; s/$/"/' | tr '\n' ' ')
 
@@ -137,6 +140,7 @@ mmdebstrap --mode=unshare --variant=minbase --architectures=armhf,armel \
 	--customize-hook="upload '$OUT/authorized_keys' /root/.ssh/authorized_keys" \
 	--customize-hook='chown -R root:root "$1/root/.ssh" && chmod 700 "$1/root/.ssh" && chmod 600 "$1/root/.ssh/authorized_keys"' \
 	--customize-hook="cd \"\$1\" && chown root:root . $OVL_PATHS && chmod go-w . $OVL_PATHS" \
+	--customize-hook='chroot "$1" dpkg-divert --local --rename --divert /usr/share/backgrounds/xfce/xfce-x.svg.debian --add /usr/share/backgrounds/xfce/xfce-x.svg && cp "$1/usr/share/backgrounds/xfce/xfce-cp-dark.svg" "$1/usr/share/backgrounds/xfce/xfce-x.svg"' \
 	--customize-hook="upload '$TOP/src/mainline/debian/panel-volume.sh' /tmp/panel-volume.sh" \
 	--customize-hook='sh "$1/tmp/panel-volume.sh" "$1/etc/xdg/xfce4/panel/default.xml" && rm "$1/tmp/panel-volume.sh"' \
 	--customize-hook='chmod 440 "$1/etc/sudoers.d/tv"' \

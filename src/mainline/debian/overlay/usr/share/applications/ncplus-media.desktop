@@ -3,6 +3,6 @@ Type=Application
 Name=Media Center
 Comment=Play music and movies with the TV's remote
 Exec=ncplus-media
-Icon=applications-multimedia
+Icon=/usr/share/ncplus/icons/ncplus-media.svg
 Terminal=false
 Categories=AudioVideo;Audio;Video;Player;

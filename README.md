@@ -277,9 +277,12 @@ and all of `/mnt`. Each folder lists its folders and files as they are, with not
 
 - Arrows and OK to choose. Back goes up, Home goes to the top menu. Play on a folder plays its music.
 - Music: OK pauses, left/right seek 10 s, CH+/CH- or the rewind/forward keys change the song. A folder plays
-  in order, file name order.
+  in order, file name order. Now Playing shows the album art (the picture in the file's tags, or `cover.jpg`,
+  `folder.jpg` or another picture in the folder) and a spectrum visualizer.
 - Movies: on the video plane, with no controls on screen. OK pauses, left/right seek 10 s, up/down 1 minute,
-  Back stops.
+  Back stops. If no frame reaches the screen in the first seconds (a codec the TV can't decode in hardware
+  and the CPU can't keep up with), it stops and says why. What played each movie (decoder, picture format,
+  frames shown) is logged in `~/.cache/ncplus/media.log`.
 - Red turns the screen off; any key turns it back on. Green is the screen timer: each press picks the next of
   off, 5, 10, 15 and 30 minutes without a key, after which the screen turns off (never during a movie). A dark
   screen lights for 30 seconds when the song changes.
