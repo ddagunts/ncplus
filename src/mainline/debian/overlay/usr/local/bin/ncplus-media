@@ -1,0 +1,19 @@
+#!/bin/sh
+# ncplus-media: the Media Center (/usr/local/lib/ncplus/media.py), full screen, for the remote.
+# Started at login (/etc/xdg/autostart/ncplus-media.desktop, unless rc.local says
+# "media_center off"), from its desktop icon, and by the remote's Home key.
+#
+# However the player ends (Exit, a crash, kill -9), the panel is lit again and X's screen
+# blanking is back on: a dark screen with nothing to undo it would look like a dead TV.
+python3 /usr/local/lib/ncplus/media.py "$@"
+rc=$?
+[ "$rc" = 3 ] && exit 0		# handed over to the copy already running: leave it be
+for bl in /sys/class/backlight/*/bl_power; do
+	[ -w "$bl" ] && [ "$(cat "$bl")" != 0 ] && echo 0 > "$bl"
+done
+flag=${XDG_RUNTIME_DIR:-/tmp}/ncplus-media.dpms
+if [ -e "$flag" ]; then
+	xset +dpms
+	rm -f "$flag"
+fi
+exit "$rc"

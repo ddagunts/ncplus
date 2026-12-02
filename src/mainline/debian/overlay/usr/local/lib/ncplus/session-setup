@@ -1,0 +1,36 @@
+#!/bin/sh
+# session-setup (/etc/xdg/autostart/ncplus-session-setup.desktop): at each login of the desktop
+# user, put what ncplus adds to Xfce in place, once each, so what the user removes stays removed:
+#   - "Media Center" and "Check for Updates" icons on the desktop, marked trusted (Xfce asks
+#     about "untrusted launchers" otherwise: it trusts an executable one whose checksum it has
+#     in the GVFS metadata)
+#   - the remote's Home key (XF86HomePage) opens the Media Center
+# What was done is listed in ~/.config/ncplus/session-setup.
+state=$HOME/.config/ncplus/session-setup
+desk=$HOME/Desktop
+mkdir -p "${state%/*}" "$desk"
+touch "$state"
+done_() { grep -qx "$1" "$state"; }
+mark() { echo "$1" >> "$state"; }
+
+for app in ncplus-media netcast-update-check; do
+	done_ "icon $app" && continue
+	src=/usr/share/applications/$app.desktop dst=$desk/$app.desktop
+	[ -f "$src" ] || continue
+	[ -e "$dst" ] || install -m 755 "$src" "$dst"
+	# gvfsd-metadata may still be starting with the session: a few tries
+	for i in 1 2 3 4 5; do
+		gio set -t string "$dst" metadata::xfce-exe-checksum \
+			"$(sha256sum "$dst" | cut -d ' ' -f 1)" 2>/dev/null && break
+		sleep 2
+	done
+	mark "icon $app"
+done
+
+if ! done_ 'key Home'; then
+	p=/commands/custom/XF86HomePage
+	xfconf-query -c xfce4-keyboard-shortcuts -p "$p" -s ncplus-media 2>/dev/null ||
+		xfconf-query -c xfce4-keyboard-shortcuts -p "$p" -n -t string -s ncplus-media &&
+		mark 'key Home'
+fi
+exit 0

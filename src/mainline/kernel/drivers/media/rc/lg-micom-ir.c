@@ -73,7 +73,8 @@ struct micom_ir {
 /*
  * Codes from the key table in RELEASE (all LG remotes). Xorg only gets key codes up to 247,
  * so the keys useful on a desktop are ones it has: Back = Esc, CH+/- = Page Up/Down,
- * the colour keys = F1-F4. "ir-keytable" can change all of it at run time.
+ * the colour keys = F1-F4, Info/Guide/TV/Favourites = F13-F16 (ncplus-media uses them).
+ * "ir-keytable" can change all of it at run time.
  *
  * Power is KEY_POWER: logind shuts the system down. See micom_ir_power().
  */
@@ -124,11 +125,12 @@ static struct rc_map_table lg_netcast[] = {
 	{ LG(0x8e), KEY_FASTFORWARD },
 	{ LG(0xbd), KEY_RECORD },
 
-	{ LG(0x0f), KEY_TV },
-	{ LG(0x1e), KEY_FAVORITES },
-	{ LG(0xaa), KEY_INFO },
-	{ LG(0xa9), KEY_PROGRAM },		/* Guide */
-	{ LG(0xab), KEY_PROGRAM },		/* Guide */
+	/* KEY_INFO, KEY_PROGRAM, KEY_TV and KEY_FAVORITES are over 247: X would drop them */
+	{ LG(0xaa), KEY_F13 },			/* Info */
+	{ LG(0xa9), KEY_F14 },			/* Guide */
+	{ LG(0xab), KEY_F14 },			/* Guide */
+	{ LG(0x0f), KEY_F15 },			/* TV */
+	{ LG(0x1e), KEY_F16 },			/* Favourites */
 };
 
 static struct rc_map_list lg_netcast_map = {

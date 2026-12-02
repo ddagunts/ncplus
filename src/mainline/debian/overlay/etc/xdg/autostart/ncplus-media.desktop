@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Media Center
+Comment=Starts the Media Center at login, unless rc.local on the stick says "media_center off"
+Exec=ncplus-media --autostart
+Icon=applications-multimedia
+Terminal=false
+NoDisplay=true

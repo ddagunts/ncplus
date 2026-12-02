@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=ncplus desktop setup
+Comment=Desktop icons for the Media Center and the update check, the remote's Home key (once each)
+Exec=/usr/local/lib/ncplus/session-setup
+Terminal=false
+NoDisplay=true

@@ -8,10 +8,14 @@ src=/mnt/stick/rc.local
 install -d -m 700 /run/netcast
 tr -d '\r' < "$src" > /run/netcast/rc.local
 cd /root || exit 1
+# The Media Center's settings (media_center, media_folder, media_key) start empty at every run;
+# the helpers that write them come from BASH_ENV, so rc.local needn't define them.
+install -m 644 /dev/null /run/ncplus-media.conf
 echo "rc.local: running $src"
 # Jobs it leaves in the background (... &) keep the pipe open, so tee goes on logging them
 # and the status line below comes once they are done too.
-bash /run/netcast/rc.local < /dev/null 2>&1 | tee /mnt/stick/rc.local.log
+BASH_ENV=/usr/local/lib/ncplus/rclocal-helpers.sh bash /run/netcast/rc.local < /dev/null 2>&1 |
+	tee /mnt/stick/rc.local.log
 rc=${PIPESTATUS[0]}
 echo "rc.local: exit status $rc"
 exit "$rc"

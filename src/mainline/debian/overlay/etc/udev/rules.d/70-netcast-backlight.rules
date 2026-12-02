@@ -1,0 +1,3 @@
+# The panel backlight (lg-micom-bl, /sys/class/backlight/micom) for group video, so the
+# desktop user's Media Center can switch it off and on (bl_power: 4 off, 0 on).
+SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chgrp video /sys%p/bl_power /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/bl_power /sys%p/brightness"

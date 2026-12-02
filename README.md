@@ -67,6 +67,7 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | Bluetooth | with a USB dongle. An LE keyboard works |
 | GPU | OpenGL ES 2, off-screen and full screen. The desktop is drawn by the CPU |
 | Desktop | Xfce on Xorg, Firefox ESR, VLC, compressed swap |
+| Media Center | a full-screen music and movie player for the remote, started at boot ([Media Center](#media-center)). Not tried on the TV yet |
 | Video | H.264 decoded by the TV's hardware and shown full screen on its video plane, with no copy in between: Parole plays files that way, with sound. Smooth up to 1080p at 60 fps (the plane runs at 60 Hz, so 24/25 fps has an uneven cadence). Other codecs on the CPU |
 | Network shares | SMB 2.1/3 and NFS (v3, v4) clients. Built in 1.0, not tried on the TV yet |
 | Backlight | on/off |
@@ -267,6 +268,26 @@ sudo journalctl -b -u netcast-rclocal
 
 In Debian the file is `/mnt/stick/rc.local`. To run it again without a reboot, use
 `sudo systemctl restart netcast-rclocal`.
+
+### Media Center
+
+A full-screen player for music and movies, made for the remote. It starts at every boot, before you
+see the desktop. Its top menu has the share at `/mnt/share` (mount it in the [boot script](#boot-script-rclocal))
+and all of `/mnt`. Each folder lists its folders and files as they are, with nothing scanned or hidden.
+
+- Arrows and OK to choose. Back goes up, Home goes to the top menu. Play on a folder plays its music.
+- Music: OK pauses, left/right seek 10 s, CH+/CH- or the rewind/forward keys change the song. A folder plays
+  in order, file name order.
+- Movies: on the video plane, with no controls on screen. OK pauses, left/right seek 10 s, up/down 1 minute,
+  Back stops.
+- Red turns the screen off; any key turns it back on. Green is the screen timer: each press picks the next of
+  off, 5, 10, 15 and 30 minutes without a key, after which the screen turns off (never during a movie). A dark
+  screen lights for 30 seconds when the song changes.
+- Blue (or Exit) asks, then goes back to the desktop. Its desktop icon, or Home on the remote, brings it back.
+
+In the boot script, `media_center off` stops it starting at boot, `media_folder <name> <path>` puts your own
+folders on its top menu, and `media_key <key> <action>` changes what Red, Green, Yellow, Blue, Guide, TV and
+Favourites do. The [example](src/mainline/stick/rc.local.example) lists the actions.
 
 ### TV name (hostname)
 

@@ -35,6 +35,25 @@ bt_connected() {
 }
 
 
+# ---- Media Center -------------------------------------------------------------------------
+# A full-screen player for music and movies, for the remote. It starts at every boot; Exit on
+# the remote (or Blue) goes back to the desktop, and Home or its desktop icon brings it back.
+# These helpers are built in (no need to define them). Put them before any slow step: the
+# Media Center reads them a few seconds after the desktop starts.
+#   media_center off: don't start it at boot
+#   media_folder <name> <path>: a folder on its top menu, in this order. With none it shows
+#     /mnt/share and all of /mnt.
+#   media_key <key> <action>: keys red green yellow blue (and guide tv favourites);
+#     actions backlight (screen off; any key turns it back on), screentimer (screen off after
+#     5, 10, 15 or 30 minutes without a key: each press picks the next, and it remembers),
+#     exit, home, playpause, none. Unless you say otherwise Red is backlight, Green is
+#     screentimer and Blue is exit. A dark screen lights for 30 seconds when the song changes.
+#media_center off
+#media_folder Music "/mnt/share/My Music"
+#media_folder Movies /mnt/share/Movies
+#media_key yellow playpause
+
+
 # ---- Time zone ----------------------------------------------------------------------------
 # Debian starts on UTC. The zone is kept in debian.img, so after the first boot it is already
 # set when the desktop starts; setting it here brings it back after an update. List the
