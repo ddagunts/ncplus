@@ -48,8 +48,8 @@ You need a root shell on the TV (telnet, see [openlgtv](https://github.com/openl
    ```
 
 The telnet session drops and the desktop is up in about a minute. `sudo reboot` goes back to LG's system.
-To update later, delete the `netcast` folder and extract the new zip: your settings at the root stay
-([Updating](#updating)). The details are in [Getting started](#getting-started).
+To update later, use **Check for Updates** in Debian's System menu, or delete the `netcast` folder and
+extract the new zip. Your settings at the root of the stick stay ([Updating](#updating)). The details are in [Getting started](#getting-started).
 
 ## What works
 
@@ -103,9 +103,32 @@ You need:
 
 To see whether a new version is out, open **Applications > System > Check for Updates** (or run
 `netcast-update-check`). It compares `netcast/VERSION` on the stick with the latest release on GitHub. It
-contacts GitHub only when you run it, and it doesn't download or change anything.
+contacts GitHub only when you run it. If a newer release is out, it offers to install it.
 
-Delete the `netcast` folder and extract the new zip. Your `authorized_keys`, `wifi.conf`, `rc.local`,
+**From Debian on the TV:** Check for Updates, or `netcast-update` in a terminal:
+
+1. It downloads the release zip and its signature (`netcast-debian.zip.sig`) to the stick, and checks that
+   the zip is signed by the project's release key (the one in
+   [`allowed_signers`](src/mainline/debian/overlay/usr/local/share/ncplus/allowed_signers), which the image
+   carries). If the check fails, nothing is unpacked.
+2. It unpacks the zip into `netcast.new`, next to the `netcast` folder, and deletes the zip. The stick needs
+   room for the zip and a second `netcast` folder: about 4 GB.
+3. Debian can't replace the folder it runs from, so the next `fire.sh` run on LG's system does that, before
+   anything else: `netcast` becomes `netcast.old` and `netcast.new` becomes `netcast`. Then the new `fire.sh`
+   runs. `fire-history.log` records it.
+
+`netcast-update --status` shows what's installed, staged and kept. `netcast-update --rollback` stages
+`netcast.old` again, and the next `fire.sh` run swaps the two folders back. The next update deletes
+`netcast.old`; you can also delete it yourself to free its 3.3 GB. If the power goes off between `fire.sh`'s
+two renames (a fraction of a second), the stick has `netcast.old` and `netcast.new` but no `netcast`:
+rename `netcast.new` to `netcast`. Releases without a `.sig` file, and versions without `netcast-update`,
+are updated by hand.
+
+**By hand:** delete the `netcast` folder and extract the new zip. To check the zip first, download
+`netcast-debian.zip.sig` too and run
+`ssh-keygen -Y verify -f allowed_signers -I ncplus-release -n ncplus-release -s netcast-debian.zip.sig < netcast-debian.zip`.
+
+Either way, your `authorized_keys`, `wifi.conf`, `rc.local`,
 `hostname`, the TV's SSH host keys (`ssh_host_keys`) and Bluetooth pairings (`bluetooth.tar`) are outside that folder, so they
 stay as they are. The new
 `debian.img` replaces the old one, including the packages you installed and the files you saved in it. Up to

@@ -173,7 +173,12 @@ Install
      The .example files themselves are never read.
 
 Updating
-  Delete the old "netcast" folder and unzip the new release. Your authorized_keys, wifi.conf,
+  From Debian: Applications > System > Check for Updates, or "netcast-update" in a terminal. It
+  downloads the new release, checks its signature and unpacks it into a "netcast.new" folder
+  beside "netcast" (the stick needs about 4 GB free). The next fire.sh run on LG's system swaps
+  the folders: the old one is kept as "netcast.old" ("netcast-update --rollback" goes back).
+  By hand: delete the old "netcast" folder and unzip the new release.
+  Either way, your authorized_keys, wifi.conf,
   rc.local, hostname, the TV's SSH host keys (ssh_host_keys, saved at the first boot) and Bluetooth
   pairings (bluetooth.tar) at the root of the stick stay as they are. The new debian.img replaces everything you
   installed or saved in the old one. Up to 1.1, authorized_keys and wifi.conf lived in

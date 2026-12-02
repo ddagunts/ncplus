@@ -33,6 +33,9 @@
 # return, so a hang after that resets the TV into LG's software in about 2.5 min; the next
 # run then adds nckexec's "last fire" line (how far that fire got, kept in the RAM hole).
 #
+# Updates: if netcast-update (in Debian) staged a new release in <stick>/netcast.new, both
+# modes first swap it in (the current folder becomes netcast.old) and run its fire.sh.
+#
 # WARNING: never boot a different (non-stock) kernel on a TV that doesn't pass ncpreflight.
 # A kernel that misbehaves can leave it permanently unbootable. This script refuses unless
 # ncpreflight says ok; don't bypass it.
@@ -50,6 +53,50 @@ if [ -f "$HIST" ] && [ "$(wc -l < "$HIST")" -gt 400 ]; then
 	tail -n 200 "$HIST" > "$HIST.tmp" && mv "$HIST.tmp" "$HIST"
 fi
 hist "start"
+
+# An update that netcast-update (in Debian) staged in netcast.new beside the netcast folder:
+# netcast becomes netcast.old (netcast-update --rollback stages it again) and netcast.new
+# becomes netcast, then the new fire.sh runs. Only if netcast.new/UPDATE-READY is there
+# (netcast-update writes it last) and so is every file a jump needs.
+install_update() {
+	S=${K%/netcast/mainline}
+	[ "$S" != "$K" ] && [ -f "$S/netcast.new/UPDATE-READY" ] || return 0
+	for f in VERSION mainline/fire.sh mainline/nckexec.ko mainline/Image \
+		mainline/mt5398-lg-netcast.dtb mainline/debian.img tools/ncpreflight; do
+		if [ ! -s "$S/netcast.new/$f" ]; then
+			echo "fire.sh: the update in netcast.new has no $f: not installed" >&2
+			hist "update in netcast.new not installed: no $f"
+			return 0
+		fi
+	done
+	from=$(cat "$S/netcast/VERSION" 2>/dev/null)
+	to=$(cat "$S/netcast.new/VERSION")
+	echo "fire.sh: installing $to (was ${from:-unknown})"
+	if [ -e "$S/netcast.old" ] && ! rm -rf "$S/netcast.old"; then
+		hist "update not installed: can't remove netcast.old"
+		return 0
+	fi
+	cp "$HIST" "$S/netcast.new/mainline/" 2>/dev/null
+	if ! mv "$S/netcast" "$S/netcast.old"; then
+		hist "update not installed: can't rename netcast"
+		return 0
+	fi
+	sync
+	# a power cut right here leaves netcast.old and netcast.new: rename netcast.new to netcast
+	if ! mv "$S/netcast.new" "$S/netcast"; then
+		mv "$S/netcast.old" "$S/netcast"
+		sync
+		hist "update not installed: can't rename netcast.new"
+		return 0
+	fi
+	rm -f "$S/netcast/UPDATE-READY"
+	sync
+	hist "installed $to (was ${from:-unknown}, now in netcast.old)"
+	export NETCAST_UPDATED="$to"
+	exec sh "$K/fire.sh" "$@"
+}
+[ -n "${NETCAST_UPDATED:-}" ] || install_update "$@"
+
 for f in nckexec.ko Image mt5398-lg-netcast.dtb; do
 	[ -s "$K/$f" ] || { echo "fire.sh: missing $K/$f" >&2; exit 1; }
 done

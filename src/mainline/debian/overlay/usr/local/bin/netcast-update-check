@@ -1,14 +1,19 @@
 #!/bin/sh
 # netcast-update-check [--wait]: is a newer ncplus release out?
 # Compares netcast/VERSION on the stick with the latest release on GitHub. Contacts GitHub
-# only when run, and changes nothing: updating is still delete netcast/ + extract the zip.
-# --wait (the menu entry): ask before closing, offer to open the download page.
+# only when run, and changes nothing itself: netcast-update downloads and stages a release.
+# --wait (the menu entry): ask before closing, offer to install a newer release.
 REPO=ddagunts/ncplus
 PAGE=https://github.com/$REPO/releases/latest
 
 have=$(cat /mnt/stick/netcast/VERSION 2>/dev/null | tr -d '\r\n')
 [ -n "$have" ] || have=unknown
 echo "Installed:      $have"
+staged=
+if [ -f /mnt/stick/netcast.new/UPDATE-READY ]; then
+	staged=$(cat /mnt/stick/netcast.new/VERSION 2>/dev/null | tr -d '\r\n')
+	echo "Staged:         ${staged:-unknown}, installed by fire.sh at its next run"
+fi
 
 latest=$(wget -q -T 15 -O - "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null |
 	grep -o '"tag_name": *"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')
@@ -30,18 +35,31 @@ else
 			echo "Up to date (a development build, newer than the latest release)."
 		fi
 	else
-		newer=yes
-		echo "A new version is out: $PAGE"
-		echo "To update: delete the netcast folder on the stick and extract the new zip."
+		if [ "$staged" = "$latest" ]; then
+			echo "It is staged: go back to LG's system (sudo reboot) and start Linux with fire.sh."
+		else
+			newer=yes
+			echo "A new version is out: $PAGE"
+			echo "To update: netcast-update, or delete the netcast folder on the stick and"
+			echo "extract the new zip."
+		fi
 	fi
 fi
 
 if [ "${1:-}" = --wait ]; then
 	echo
 	if [ $newer = yes ]; then
-		printf 'Open the download page? [y/N] '
+		printf 'Install it (download, check and stage it for the next start)? [y/N] '
 		read -r a
-		case "$a" in [yY]*) setsid xdg-open "$PAGE" >/dev/null 2>&1 & sleep 1 ;; esac
+		case "$a" in
+		[yY]*)
+			echo
+			netcast-update
+			echo
+			printf 'Press Enter to close. '
+			read -r a
+			;;
+		esac
 	else
 		printf 'Press Enter to close. '
 		read -r a

@@ -1,0 +1,371 @@
+#!/usr/bin/python3
+"""netcast-update: download a newer ncplus release, check its signature and stage it on the stick.
+
+  netcast-update [--yes] [--force]   the latest release on GitHub (--force: even if not newer)
+  netcast-update --from URL [--yes]  URL/netcast-debian.zip and URL/netcast-debian.zip.sig
+                                     instead (a test server: the signature is still required)
+  netcast-update --status            what is installed, staged and kept
+  netcast-update --rollback [--yes]  stage the previous version (netcast.old) again
+
+Debian runs from netcast/mainline/debian.img on the stick, so it can't replace that folder
+while it runs. This unpacks the new release into netcast.new/ next to it and writes
+netcast.new/UPDATE-READY last. The next fire.sh run on LG's system renames netcast to
+netcast.old and netcast.new to netcast before it does anything else, then runs the new fire.sh.
+
+The zip must carry a valid signature (ssh-keygen -Y sign, namespace ncplus-release) by the key
+in /usr/local/share/ncplus/allowed_signers, or nothing is unpacked. Runs itself through sudo.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+import zipfile
+
+REPO = "ddagunts/ncplus"
+STICK = os.environ.get("NETCAST_STICK", "/mnt/stick")	# NETCAST_*: for tests on a PC
+SIGNERS = os.environ.get("NETCAST_SIGNERS", "/usr/local/share/ncplus/allowed_signers")
+NAMESPACE = IDENTITY = "ncplus-release"
+ZIPNAME = "netcast-debian.zip"
+CUR, NEW, OLD = (os.path.join(STICK, d) for d in ("netcast", "netcast.new", "netcast.old"))
+PART = NEW + ".part"
+DL = os.path.join(STICK, "netcast-update")	# the download, removed once unpacked
+MARK = "UPDATE-READY"
+# what a jump needs; fire.sh checks the same list before it installs netcast.new
+NEEDED = ["VERSION", "mainline/fire.sh", "mainline/nckexec.ko", "mainline/Image",
+	  "mainline/mt5398-lg-netcast.dtb", "mainline/debian.img", "tools/ncpreflight"]
+MARGIN = 64 << 20
+
+KEEP_NOTE = """\
+The new debian.img replaces this whole system: packages you installed and files you saved in it
+(in /home/tv too) are not carried over, so copy what you want to keep to the stick first. Your
+settings at the root of the stick (wifi.conf, authorized_keys, rc.local, hostname, the SSH host
+keys, Bluetooth pairings) stay."""
+NEXT_NOTE = """\
+Next: go back to LG's system ("sudo reboot") and start Linux with fire.sh as usual. It installs
+%s first: netcast becomes netcast.old and netcast.new becomes netcast."""
+
+
+def say(*a):
+	print(*a, flush=True)
+
+
+def die(msg):
+	print("netcast-update: " + msg, file=sys.stderr, flush=True)
+	sys.exit(1)
+
+
+def version(folder):
+	try:
+		with open(os.path.join(folder, "VERSION")) as f:
+			return f.read().strip() or None
+	except OSError:
+		return None
+
+
+def vkey(v):
+	"""v1.4.2-3-gabc1234-dirty -> (1, 4, 2); None if it isn't a release version"""
+	try:
+		return tuple(int(x) for x in v.split("-")[0].lstrip("v").split("."))
+	except (AttributeError, ValueError):
+		return None
+
+
+def du(path):
+	if os.path.isfile(path):
+		return os.path.getsize(path)
+	n = 0
+	for root, _, files in os.walk(path):
+		for f in files:
+			try:
+				n += os.path.getsize(os.path.join(root, f))
+			except OSError:
+				pass
+	return n
+
+
+def gb(n):
+	return "%.1f GB" % (n / 1e9) if n >= 1e9 else "%d MB" % (n / 1e6)
+
+
+def ask(question, yes):
+	if yes:
+		return True
+	try:
+		return input(question + " [y/N] ").strip().lower().startswith("y")
+	except EOFError:
+		return False
+
+
+def remove(path):
+	if os.path.isdir(path):
+		shutil.rmtree(path)
+	elif os.path.exists(path):
+		os.remove(path)
+
+
+def complete(folder):
+	"""the first file a jump needs that folder lacks, or None"""
+	for f in NEEDED:
+		p = os.path.join(folder, f)
+		if not os.path.isfile(p) or os.path.getsize(p) == 0:
+			return f
+	return None
+
+
+def http_json(url):
+	req = urllib.request.Request(url, headers={"User-Agent": "netcast-update",
+						  "Accept": "application/vnd.github+json"})
+	try:
+		with urllib.request.urlopen(req, timeout=20) as r:
+			return json.load(r)
+	except (urllib.error.URLError, OSError, ValueError) as e:
+		die("couldn't reach GitHub (%s): is the TV online, with DNS and the right time?" % e)
+
+
+def http_size(url):
+	req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "netcast-update"})
+	try:
+		with urllib.request.urlopen(req, timeout=20) as r:
+			return int(r.headers.get("Content-Length") or 0) or None
+	except (urllib.error.URLError, OSError, ValueError) as e:
+		die("couldn't reach %s: %s" % (url, e))
+
+
+def wget(url, dest, resume, progress=True):
+	if not resume:
+		remove(dest)
+	cmd = ["wget", "-q", "-T", "30", "-t", "5"]
+	if progress:
+		cmd += ["--show-progress", "--progress=bar:force:noscroll"]
+	if resume:
+		cmd.append("-c")
+	if subprocess.call(cmd + ["-O", dest, url]) != 0:
+		die("downloading %s failed. Run netcast-update again: it carries on where it stopped." % url)
+
+
+def verify(zpath, spath):
+	with open(zpath, "rb") as z:
+		r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", SIGNERS, "-I", IDENTITY,
+				    "-n", NAMESPACE, "-s", spath], stdin=z, capture_output=True, text=True)
+	return r.returncode == 0, (r.stdout + r.stderr).strip()
+
+
+def check_zip(zf, want):
+	"""-> (VERSION in the zip, bytes the netcast folder unpacks to)"""
+	total = 0
+	names = set()
+	for i in zf.infolist():
+		n = i.filename
+		if n.startswith("/") or "\\" in n or ".." in n.split("/"):
+			die("the zip has a file outside the stick (%s): not installed" % n)
+		if n.startswith("netcast/"):
+			total += i.file_size
+			names.add(n)
+		elif "/" in n or not n.endswith(".example"):
+			die("the zip has an unexpected file (%s): not installed" % n)
+	for f in NEEDED:
+		if "netcast/" + f not in names:
+			die("the zip has no netcast/%s: not installed" % f)
+	ver = zf.read("netcast/VERSION").decode("utf-8", "replace").strip()
+	if want and ver != want:
+		die("the zip says it is %s, the release is %s: not installed" % (ver, want))
+	return ver, total
+
+
+def extract(zf, dest, total):
+	done = shown = 0
+	for i in zf.infolist():
+		if not i.filename.startswith("netcast/") or i.is_dir():
+			continue
+		target = os.path.join(dest, i.filename[len("netcast/"):])
+		os.makedirs(os.path.dirname(target), exist_ok=True)
+		with zf.open(i) as src, open(target, "wb") as dst:	# zf.open checks the CRC
+			while True:
+				b = src.read(1 << 20)
+				if not b:
+					break
+				dst.write(b)
+				done += len(b)
+				if done - shown >= 64 << 20:
+					shown = done
+					print("\r  unpacking: %s of %s " % (gb(done), gb(total)), end="", flush=True)
+			dst.flush()
+			os.fsync(dst.fileno())
+	say("\r  unpacking: %s of %s, done" % (gb(done), gb(total)))
+
+
+def stage_mark(folder, ver):
+	with open(os.path.join(folder, MARK), "w") as f:
+		f.write(ver + "\n")
+		f.flush()
+		os.fsync(f.fileno())
+	os.sync()
+
+
+def status():
+	say("Installed:      %s" % (version(CUR) or "unknown"))
+	if os.path.isdir(NEW):
+		if os.path.exists(os.path.join(NEW, MARK)):
+			say("Staged:         %s in netcast.new: fire.sh installs it at its next run"
+			    % (version(NEW) or "unknown"))
+		else:
+			say("netcast.new:    incomplete, ignored (netcast-update replaces it)")
+	if os.path.isdir(OLD):
+		say("Previous:       %s in netcast.old (%s; netcast-update --rollback brings it back)"
+		    % (version(OLD) or "unknown", gb(du(OLD))))
+
+
+def rollback(yes):
+	have = version(CUR) or "unknown"
+	old = version(OLD)
+	if not os.path.isdir(OLD) or not old:
+		die("there is no netcast.old on the stick: nothing to go back to")
+	missing = complete(OLD)
+	if missing:
+		die("netcast.old has no %s: it can't be started" % missing)
+	say("Installed: %s\nGo back to: %s (netcast.old)" % (have, old))
+	say("netcast.old holds that version's own debian.img, as it was when you updated. This one, with\n"
+	    "your changes, becomes netcast.old in turn.")
+	if os.path.isdir(NEW):
+		say("This removes netcast.new (%s)." % (version(NEW) or "incomplete"))
+	if not ask("Go on?", yes):
+		die("stopped, nothing changed")
+	remove(NEW)
+	remove(PART)
+	os.rename(OLD, NEW)
+	stage_mark(NEW, old)
+	say("Staged %s.\n%s" % (old, NEXT_NOTE % old))
+
+
+def install(src_url, yes, force):
+	have = version(CUR)
+	if not have:
+		die("no netcast/VERSION in %s: is the stick there?" % STICK)
+
+	if src_url:
+		base = src_url.rstrip("/")
+		zurl, surl, tag = base + "/" + ZIPNAME, base + "/" + ZIPNAME + ".sig", None
+		zsize = http_size(zurl)
+		say("Installed: %s\nUpdate from: %s" % (have, zurl))
+	else:
+		rel = http_json("https://api.github.com/repos/%s/releases/latest" % REPO)
+		tag = rel.get("tag_name")
+		assets = {a.get("name"): a for a in rel.get("assets", [])}
+		if not tag or ZIPNAME not in assets:
+			die("the latest release has no %s" % ZIPNAME)
+		hk, lk = vkey(have), vkey(tag)
+		if not force and hk and lk and hk >= lk:
+			say("Installed: %s, latest release: %s. Up to date." % (have, tag))
+			return
+		if ZIPNAME + ".sig" not in assets:
+			die("release %s isn't signed, so it can't be installed from here: update by hand "
+			    "(README, Updating)" % tag)
+		zurl = assets[ZIPNAME]["browser_download_url"]
+		surl = assets[ZIPNAME + ".sig"]["browser_download_url"]
+		zsize = assets[ZIPNAME].get("size")
+		if not force and version(NEW) == tag and os.path.exists(os.path.join(NEW, MARK)):
+			say("%s is already staged in netcast.new: fire.sh installs it at its next run." % tag)
+			return
+		say("Installed: %s\nUpdate to: %s" % (have, tag))
+
+	# room: the zip, then the new folder beside the old one (estimated by the old one's size)
+	stale = [p for p in (NEW, PART, OLD) if os.path.exists(p)]
+	here = os.path.join(DL, tag or "from-url")
+	others = [os.path.join(DL, d) for d in (os.listdir(DL) if os.path.isdir(DL) else [])
+		  if os.path.join(DL, d) != here]
+	free = shutil.disk_usage(STICK).free + sum(du(p) for p in stale + others) + du(here)
+	need = (zsize or 0) + du(CUR) + MARGIN
+	say("Download: %s, signed. Needs about %s free on the stick, %s can be."
+	    % (gb(zsize) if zsize else "size unknown", gb(need), gb(free)))
+	if free < need:
+		die("not enough room on the stick. Free some, or update by hand (README, Updating).")
+	say(KEEP_NOTE)
+	say("The version you run now stays on the stick as netcast.old (%s): \"netcast-update --rollback\"\n"
+	    "brings it back." % gb(du(CUR)))
+	if os.path.isdir(OLD):
+		say("This removes netcast.old (%s), the version before it." % (version(OLD) or "unknown"))
+	if os.path.isdir(NEW):
+		say("This replaces netcast.new (%s)." % (version(NEW) or "incomplete"))
+	if not ask("Download and stage it?", yes):
+		die("stopped, nothing changed")
+
+	# netcast.old only goes once the download checks out, unless the download needs its room
+	for p in [p for p in stale + others if p != OLD]:
+		remove(p)
+	if os.path.isdir(OLD) and shutil.disk_usage(STICK).free + du(here) < (zsize or 0) + MARGIN:
+		remove(OLD)
+	os.sync()
+	os.makedirs(here, exist_ok=True)
+	zpath, spath = os.path.join(here, ZIPNAME), os.path.join(here, ZIPNAME + ".sig")
+	wget(surl, spath, False, False)
+	wget(zurl, zpath, bool(tag))
+	ok, out = verify(zpath, spath)
+	if not ok:
+		remove(DL)
+		die("the signature check failed (%s).\nThe download is damaged or not signed by ncplus's "
+		    "release key. Nothing was installed." % out)
+	say(out)
+
+	with zipfile.ZipFile(zpath) as zf:
+		ver, total = check_zip(zf, tag)
+		if src_url and not force and vkey(have) and vkey(ver) and vkey(have) >= vkey(ver):
+			remove(DL)
+			say("The zip holds %s, not newer than %s: nothing to do (--force stages it anyway)."
+			    % (ver, have))
+			return
+		remove(OLD)
+		os.sync()
+		if shutil.disk_usage(STICK).free < total + MARGIN:
+			remove(DL)
+			die("%s unpacks to %s: not enough room on the stick." % (ver, gb(total)))
+		say("Unpacking %s into %s" % (ver, NEW))
+		try:
+			extract(zf, PART, total)
+		except (zipfile.BadZipFile, OSError) as e:
+			remove(PART)
+			die("unpacking failed (%s): nothing was installed" % e)
+		for i in zf.infolist():		# the .example files at the root of the stick
+			if "/" not in i.filename:
+				with open(os.path.join(STICK, i.filename), "wb") as f:
+					f.write(zf.read(i))
+	os.sync()
+	os.rename(PART, NEW)
+	stage_mark(NEW, ver)
+	remove(DL)
+	os.sync()
+	say("Staged %s.\n%s" % (ver, NEXT_NOTE % ver))
+
+
+def main():
+	args = sys.argv[1:]
+	yes, force = "--yes" in args, "--force" in args
+	src_url = None
+	if "--from" in args:
+		i = args.index("--from")
+		if i + 1 >= len(args):
+			die("--from needs a URL")
+		src_url = args[i + 1]
+		del args[i:i + 2]
+	mode = [a for a in args if a not in ("--yes", "--force")]
+	if mode not in ([], ["--status"], ["--rollback"]):
+		sys.stdout.write(__doc__)
+		sys.exit(2)
+	if mode == ["--status"]:
+		status()
+		return
+	if not os.access(STICK, os.W_OK) and os.geteuid() != 0:
+		os.execvp("sudo", ["sudo", "--", os.path.realpath(sys.argv[0])] + sys.argv[1:])
+	if mode == ["--rollback"]:
+		rollback(yes)
+	else:
+		install(src_url, yes, force)
+
+
+if __name__ == "__main__":
+	try:
+		main()
+	except KeyboardInterrupt:
+		die("stopped. Run it again: a download carries on where it stopped.")
