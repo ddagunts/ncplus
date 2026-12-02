@@ -306,8 +306,15 @@ set_rate() {
 	fi
 	# what LG's software had, for undo
 	FORCED=$("$NCRATE" status 2>/dev/null | sed -n "s/.*LG's driver says \([0-9]*\) Hz.*/\1/p")
-	"$NCRATE" "$HZ" > $RATELOG 2>&1
-	r=$?
+	# 2 = it touched nothing: early in LG's boot (autostart) it may not get a clean
+	# measurement, which would leave the panel at LG's 50 Hz (and the video plane black)
+	for try in 1 2 3; do
+		"$NCRATE" "$HZ" > $RATELOG 2>&1
+		r=$?
+		[ $r = 2 ] && [ "$HZ" != keep ] && [ $try -lt 3 ] || break
+		hist "ncrate: $(tail -1 $RATELOG) (try $try, again in 3 s)"
+		sleep 3
+	done
 	cat $RATELOG
 	[ $r = 2 ] && FORCED=		# it didn't touch anything
 	[ $r != 3 ]

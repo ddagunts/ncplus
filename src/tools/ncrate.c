@@ -26,6 +26,7 @@
  * 3 an OSD plane stayed faded out (don't boot another kernel now: its screen would stay black).
  */
 #include <fcntl.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -69,12 +70,21 @@ static volatile uint32_t *map(int fd, unsigned long phys)
 	return p;
 }
 
-/* Refresh rate from the wraps of the live line counter; 0 = no clean measurement. */
+/*
+ * Refresh rate from the wraps of the live line counter; 0 = no clean measurement. A wrap can be
+ * missed while this is scheduled out, so a try with a gap over 5 ms doesn't count. At an
+ * autostart, 30 s into LG's boot, the CPUs are busy enough that 5 plain tries all had gaps (the
+ * panel then stayed at LG's 50 Hz, and the video plane's 60 Hz picture never showed): so each
+ * try runs at real-time priority (0.4 s, on one of the two cores), and there are up to 20.
+ */
 static double measure(void)
 {
+	struct sched_param rt = { .sched_priority = 1 }, normal = { .sched_priority = 0 };
+	int realtime = sched_setscheduler(0, SCHED_FIFO, &rt) == 0;
+	double hz = 0;
 	int try;
 
-	for (try = 0; try < 5; try++) {
+	for (try = 0; try < 20 && !hz; try++) {
 		uint32_t vtotal = psc[PSC_TOTAL / 4] & 0xffff;
 		double t0 = now(), prev = t0, first = 0, last = 0, t;
 		uint32_t l, pl = psc[PSC_COUNT / 4] & 0xffff;
@@ -93,9 +103,13 @@ static double measure(void)
 			prev = t;
 		}
 		if (clean && wraps > 2 && psc[PSC_TOTAL / 4] % 0x10000 == vtotal)
-			return (wraps - 1) / (last - first);
+			hz = (wraps - 1) / (last - first);
+		else if (realtime)
+			usleep(20000);		/* let LG's threads have this core between tries */
 	}
-	return 0;
+	if (realtime)
+		sched_setscheduler(0, SCHED_OTHER, &normal);
+	return hz;
 }
 
 /* Within 1%; LG runs 100/120 Hz panels at twice the video rate. */

@@ -162,6 +162,31 @@ static const struct vp_mode vp_modes[] = {
 	{ "1080p60", 1920, 1080, VP_TABLE(ckgen_1080p60), VP_TABLE(b2r_1080p60),
 	  VP_TABLE(vplane_path_1080p) },
 };
+/*
+ * LG's live-input words, put back first. When LG shows a live input at the jump (fire.sh presses
+ * HOME so that LG's audio keeps playing: it goes back to the TV input), LG leaves its main path
+ * fed and sized for that input (an empty analog channel: the scaler measures 704 x 241), and
+ * the mode tables above don't cover the words that select it: the panel stayed black, or showed
+ * a small garbled picture in the top left corner (2026-12-02). Each of these had the same value
+ * in all 21 earlier read-backs (LG idle and playing at every rate, mainline at 720p and 1080p),
+ * so they are only different, and only written to anything new, after a live input.
+ */
+static const u32 vplane_path_undo_live[][2] = {
+	{ 0xf000d3e0, 0x00000000 },
+	{ 0xf0022404, 0x2a130f07 }, { 0xf0022420, 0x22308a07 }, { 0xf0022478, 0x8888aaaa },
+	{ 0xf00227c0, 0x200602d0 }, { 0xf00227d0, 0x00606200 }, { 0xf00227e8, 0xc000c000 },
+	{ 0xf00227fc, 0xd0090981 },
+	{ 0xf00236e4, 0x33643360 },
+	{ 0xf0024510, 0x081d1c04 }, { 0xf0024514, 0x02080802 }, { 0xf0024518, 0x270f0f02 },
+	{ 0xf002451c, 0x00140c04 }, { 0xf0024524, 0x20120e08 }, { 0xf0024580, 0x01d08200 },
+	{ 0xf0024648, 0x22084000 },
+	{ 0xf0025244, 0x07800438 }, { 0xf0025318, 0x00600000 }, { 0xf002531c, 0x00000000 },
+	{ 0xf0036024, 0xc0000fff }, { 0xf0036148, 0x00000437 }, { 0xf0036414, 0x10f98802 },
+	{ 0xf003647c, 0x00008003 }, { 0xf0036480, 0xc0808000 }, { 0xf0036488, 0x99663300 },
+	{ 0xf003648c, 0x000000cc }, { 0xf0036658, 0x00000001 }, { 0xf0036808, 0x025abc3e },
+	{ 0xf003680c, 0x20401e00 },
+};
+
 #define MODE_720P	(&vp_modes[0])
 #define MODE_1080P	(&vp_modes[1])
 
@@ -324,7 +349,19 @@ static void vplane_hw_setup(struct vplane *vp, dma_addr_t luma)
 {
 	const struct vp_mode *m = vp->mode;
 	void __iomem *ck = vp->win[W_CKGEN].va;
-	unsigned int i;
+	unsigned int i, undone = 0;
+
+	/* before B2R starts, so that the path measures B2R and not LG's input */
+	for (i = 0; i < ARRAY_SIZE(vplane_path_undo_live); i++) {
+		void __iomem *r = path_reg(vp, vplane_path_undo_live[i][0]);
+
+		if (readl(r) != vplane_path_undo_live[i][1]) {
+			writel(vplane_path_undo_live[i][1], r);
+			undone++;
+		}
+	}
+	if (undone)
+		dev_info(vp->dev, "%u words of LG's live input put back\n", undone);
 
 	for (i = 0; i < m->n_ckgen; i++)
 		writel(m->ckgen[i][1], ck + m->ckgen[i][0]);
