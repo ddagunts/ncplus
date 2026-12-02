@@ -150,13 +150,16 @@
 	 * Control blocks of all 9 channels in DSP shared memory, then channel 2's 8 KB ring
 	 * (48 kHz stereo S16). Both are in the RAM hole, in the DSP's window at 0x3e000000;
 	 * the driver only checks them and refuses if the DSP isn't in the stock state.
+	 * dacsel: the DAC source select register; DAC0 (the speakers) gets source 5, what LG's
+	 * player selects while it plays (stock idle leaves 1: silent speakers).
 	 */
 	sound {
 		compatible = "netcast,mt5398-mixsnd";
-		reg = <0x3ec0fa00 0x240>, <0x3ef6ff00 0x2000>;
-		reg-names = "ctrl", "ring";
+		reg = <0x3ec0fa00 0x240>, <0x3ef6ff00 0x2000>, <0xf0005204 0x4>;
+		reg-names = "ctrl", "ring", "dacsel";
 		netcast,channel = <2>;
 		netcast,dsp-window = <0x3e000000>;
+		netcast,dac0-source = <5>;
 	};
 
 	cpus {

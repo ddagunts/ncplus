@@ -293,6 +293,16 @@ wait for the picture. The driver fades every on-screen layer out for ten frames 
 jump in that window can leave Linux with a black screen. (Forcing 50 gives 51.4 Hz, because the force also
 starts LG's clock-tracking loop with no video input to track. `ncrate` notices and uses a different call.)
 
+### Sound
+
+LG's audio processor plays Linux's sound on the speakers only if one of LG's own audio decoders was
+running at the jump. LG runs them while it shows the home screen or a live input (it plays the input), but
+not in an app such as its media player once playback stopped: a jump from there left the speakers silent.
+So `fire.sh` first presses the remote's HOME key ([`nckey`](src/tools/nckey.c)) and waits 8 s; whether that
+opens the home screen or closes it back to the live input, the input plays. `NETCAST_HOME=0` skips it. The
+mainline driver also points the speaker DAC at that decoder's output (`0xf0005204`, which LG's player sets
+the same way).
+
 ### Stopping the CPUs
 
 `nckexec` runs the kernel's normal reboot notifiers and device shutdown, then deals with the second core.

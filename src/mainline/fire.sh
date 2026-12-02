@@ -22,6 +22,12 @@
 # (fire.log says so); if nckexec then refuses, the old rate is put back. "probe" only
 # reports the rate.
 #
+# Sound: the TV speakers only play Linux's audio if one of LG's audio decoders was playing
+# when it jumped, as LG does on its HOME screen and live input (they play the current input),
+# but not in an app such as LG's media player once playback stopped. So both modes first
+# press the remote's HOME key (nckey, in ../tools) and wait 8 s; whether that opens HOME or
+# goes back to the live input, the input then plays. NETCAST_HOME=0 skips it.
+#
 # fire-history.log (next to this script) gets a line per step, synced at once: after a TV
 # that froze, it shows how far fire.sh got. nckexec starts the watchdog at the point of no
 # return, so a hang after that resets the TV into LG's software in about 2.5 min; the next
@@ -51,6 +57,9 @@ NCRATE=
 for d in "$K" "$K/../tools"; do [ -x "$d/ncrate" ] && NCRATE=$d/ncrate && break; done
 PREFLIGHT=
 for d in "$K" "$K/../tools"; do [ -x "$d/ncpreflight" ] && PREFLIGHT=$d/ncpreflight && break; done
+NCKEY= MEMSCAN=
+for d in "$K" "$K/../tools"; do [ -z "$NCKEY" ] && [ -x "$d/nckey" ] && NCKEY=$d/nckey; done
+for d in "$K" "$K/../tools"; do [ -z "$MEMSCAN" ] && [ -x "$d/memscan" ] && MEMSCAN=$d/memscan; done
 [ -n "$PREFLIGHT" ] || { echo "fire.sh: ncpreflight not found: refusing" >&2; exit 1; }
 if ! RESULT=$("$PREFLIGHT" 2>&1) || [ "$RESULT" != "preflight: ok" ]; then
 	echo "fire.sh: ${RESULT:-preflight failed}: refusing to boot another kernel" >&2
@@ -101,6 +110,21 @@ fi
 hist "$(dmesg | sed -n 's/.*nckexec: \(last fire: .*\)/\1/p' | tail -n 1)"
 GO=/sys/module/nckexec/parameters/go
 READY=/tmp/ncboot.ready
+
+# the speaker DAC's source (AUDIO 0xf0005204 bits 2:0; 5 while LG plays an input or a file)
+dac0() {
+	[ -n "$MEMSCAN" ] || { echo "?"; return; }
+	v=$("$MEMSCAN" -r 0xf0005204 4 2>/dev/null | od -A n -t u4 | tr -d ' ')
+	[ -n "$v" ] && echo $((v & 7)) || echo "?"
+}
+
+# HOME (or back to the live input): LG then plays the current input on its audio decoders
+if [ "${NETCAST_HOME:-1}" != 0 ] && [ -n "$NCKEY" ]; then
+	d=$(dac0)
+	"$NCKEY" home > /dev/null 2>&1
+	sleep 8
+	hist "HOME key for sound: speaker DAC source $d -> $(dac0)"
+fi
 
 # put ncboot up and wait until it has drawn
 start_splash() {

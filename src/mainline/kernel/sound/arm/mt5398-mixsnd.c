@@ -19,9 +19,15 @@
  *   +0x20 read pointer (DSP writes)
  *
  * The DSP firmware, its clocks, the internal codec and the speaker amplifier are all
- * left as the stock kernel set them up. Nothing here touches the audio registers. Probe
- * refuses if the control block doesn't describe the ring from the DT, or if the DSP
- * counters are not moving.
+ * left as the stock kernel set them up. Probe refuses if the control block doesn't describe
+ * the ring from the DT, or if the DSP counters are not moving.
+ *
+ * One audio register is set: the source of DAC0, the speaker DAC (AUDIO 0xf0005204, three
+ * bits per DAC: DAC0 [2:0], DAC1 [5:3], DAC2 [8:6], as _MT5398_DacChlSel() in LG's driver).
+ * LG's media player selects source 5 while it plays (_MTADAC_SetDacChannel, MTAL ioctl
+ * 0x40080004) and puts 1 back when it stops; with 1 the mixer channels never reach the
+ * speakers. So a jump from LG idle was silent, one made while LG's player played was not.
+ * The DT gives the register ("dacsel") and the source (netcast,dac0-source).
  *
  * The stock driver leaves each channel's gain (+0x0c) at the TV's volume level, which can
  * be very low (about -37 dB on the test TV). "Master Playback Volume"/"Switch" set it for our
@@ -400,7 +406,7 @@ static int mixsnd_probe(struct platform_device *pdev)
 	struct resource *res;
 	struct snd_pcm *pcm;
 	struct mixsnd *ms;
-	u32 chan;
+	u32 chan, src;
 	int ret, i;
 
 	ms = devm_kzalloc(dev, sizeof(*ms), GFP_KERNEL);
@@ -431,6 +437,18 @@ static int mixsnd_probe(struct platform_device *pdev)
 	ret = mixsnd_check_dsp(ms, chan);
 	if (ret)
 		return ret;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "dacsel");
+	if (res && !of_property_read_u32(dev->of_node, "netcast,dac0-source", &src) && src < 8) {
+		void __iomem *dacsel = devm_ioremap(dev, res->start, 4);
+		u32 v;
+
+		if (!dacsel)
+			return -ENOMEM;
+		v = readl(dacsel);
+		writel((v & ~7u) | src, dacsel);
+		dev_info(dev, "speaker DAC0 source: stock left %u, now %u\n", v & 7, src);
+	}
 
 	hrtimer_setup(&ms->timer, mixsnd_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
 

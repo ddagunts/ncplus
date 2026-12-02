@@ -843,6 +843,17 @@ test, random sides, user right on both), but it was faint: see "Gain" below.
   word sets the loudness, with no DSP command. Restored to `0x748` afterwards. The first try (three steps with the same L/R/both tone) gave
   contradictory answers ("each clearly louder", then "about the same volume. It gets louder during the tone"). The toggle is the valid test.
 - Recon helper: `tools/audrecon.sh` (read-only).
+- **Silent after some jumps (solved 2026-12-01):** the speakers only carry MixSnd when one of LG's decoders was
+  playing at the jump. LG plays the current input on decoders 0 and 2 on its home screen and live input (MTAL
+  `SetSoureFrom(0/2, 4)`, `SetDecType(0/2, 4, 3)`, `Play(0)`, `Play(2)`, and ADAC `SetDacChannel(0, 6)`); in its
+  media player with playback stopped it doesn't, and a jump from there was silent. Tested by ear on the TV:
+  jumps while LG's player played, or from the home screen, had sound; from the stopped player, no speaker DAC
+  source (0-7, set live) gave any, nor a silent clip on decoder 2 through GStreamer, nor a replay of the player's
+  or the home screen's MTAL audio calls. `fire.sh` now presses HOME (`nckey`) and waits 8 s before the jump: from
+  the stopped player that gave sound. The calls were logged with their arguments by a stock module that wraps
+  `mtal_fops.unlocked_ioctl` (recon only, not in the repo). `_MTADAC_SetDacChannel(dac, chl)` -> `_MT5398_DacChlSel`
+  writes `0xf0005204`, 3 bits per DAC (DAC0 = speakers [2:0], DAC1 [5:3], DAC2 [8:6]); channel 6 = value 5. The
+  mainline driver sets DAC0 to 5 at probe (DT `dacsel`, `netcast,dac0-source`), what LG's player does.
 
 ## Mainline Bluetooth keyboards (2026-11-24, pairs on the TV, link keeps dropping)
 

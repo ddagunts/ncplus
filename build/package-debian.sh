@@ -184,8 +184,12 @@ Boot
          sh /mnt/usb/usb*/Drive1/netcast/mainline/fire.sh probe
   3. Boot (the telnet session drops):
          nohup sh /mnt/usb/usb*/Drive1/netcast/mainline/fire.sh go >/dev/null 2>&1 &
-     The panel shows the Linux console, then the Xfce desktop. If fire.sh refuses, LG's system
-     keeps running and netcast/mainline/fire.log says why.
+     fire.sh first presses the remote's HOME key and waits 8 s: the TV speakers only play Linux's
+     sound if LG was playing its input at the jump (NETCAST_HOME=0 in front of the command skips
+     this). Then the panel shows the Linux console, then the Xfce desktop. If fire.sh refuses, LG's
+     system keeps running and netcast/mainline/fire.log says why. If the TV freezes on LG's
+     picture instead, it restarts LG's system by itself within about 2.5 min (watchdog);
+     netcast/mainline/fire-history.log then says how far that attempt got.
 
 Using Debian
   - Xfce logs in as user "tv" (no password; sudo without a password).
