@@ -60,7 +60,7 @@ PKGS=(
 	xfce4 xfce4-terminal xfce4-notifyd xfce4-taskmanager mousepad ristretto
 	elementary-xfce-icon-theme adwaita-icon-theme fonts-dejavu xdg-utils
 	firefox-esr htop wget net-tools dnsutils wireshark tcpdump nmap vlc freerdp3-wayland netsurf-gtk smbclient
-	systemd-zram-generator sudo strace
+	systemd-zram-generator sudo strace zsh
 	# TV speakers (kernel: mt5398-mixsnd, 48 kHz stereo only): PipeWire with its Pulse and
 	# ALSA front ends, so Firefox, VLC and plain ALSA programs all reach the card
 	pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils
