@@ -469,6 +469,16 @@ Proof that it came from our handoff and not a reset through U-Boot: `/proc/cmdli
   `insmod … 'append=maxcpus=1;panic=5'`, `go`).
   If the new kernel fails it panics, and `panic=5` reboots into LG's system.
 
+- **Hang safety (2026-12-01):** `nckexec` starts the PDWNC watchdog (counter 0, enable; ~159 s) just before
+  `kernel_restart_prepare()`, and writes a progress word at each step into the CPU1 hold page (`+0xfe0`
+  `0x5398000N`, `+0xfe4` ms since the start): 1 watchdog started, 2 shutdown hooks returned, 3 CPU1 parked, 4 SMP
+  stopped, 5 IRQs off + USB DMA/GPU stopped, 6 OSD switched, 7 entering the stub, 8 (written by the stub) image
+  copied; mainline writes `0x20` (`platsmp.c`) and the initramfs `0x30` before switch_root. The next insmod logs
+  "last fire: ..." and `fire.sh` keeps it in `fire-history.log`. A captured freeze: step 2 at 79.5 s, CPU1 in the
+  hold page, step 3 never written: CPU0 hung in a `pr_emerg()` after `device_shutdown()` (LG's serial console).
+  Removed; no printk after the shutdown. LG's shutdown hooks take ~79.6 s on every jump (step 7 at 79595 ms on a
+  good one).
+
 ## Qt 6 / QML (in progress, 2026-11-20)
 
 - Qt 6.12.0 (qtbase, qtshadertools, qtdeclarative). Host tools are built in `third_party/qt/host`

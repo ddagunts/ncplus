@@ -36,6 +36,13 @@
  * The stub uses no stack and no kernel code, so nothing it relies on can be
  * overwritten by the copy.
  *
+ * Hangs. Right before kernel_restart_prepare() (past every check that can still refuse)
+ * the PDWNC watchdog is started with its full ~159 s range (wdt=1): if anything from there
+ * on hangs, in this kernel or early in the next, the SoC resets into LG's software instead
+ * of freezing; the mainline watchdog driver keeps a running watchdog fed. Each step also
+ * leaves a progress word in the CPU1 hold page (RAM hole: survives that reset and LG's
+ * boot), and the next insmod reports how far the last fire got ("nckexec: last fire: ...").
+ *
  * CPU1, without a hold request: it must be offline first (echo 0 >
  * /sys/devices/system/cpu/cpu1/online). This kernel's platform_cpu_die() flushes
  * its L1 and waits in WFI for pen_release, but that loop is stock kernel text
@@ -237,6 +244,82 @@ static void sgx_stop(void)
 #define HOLD_RELEASED	0x5398c1e0
 #define TRUSTZONE_LO	0x3f000000UL	/* secure world: the last 16 MB of the hole */
 
+/*
+ * Fire progress, in the hold page next to CPU1's words: CRUMB_MAGIC | step, and the
+ * watchdog's count (27 MHz, from 0 at the start of the fire) in ms when it was written.
+ * The stub writes CRUMB_COPIED with the MMU off; mainline writes CRUMB_LINUX
+ * (mach-mt5398/platsmp.c) and CRUMB_USERSPACE (initramfs init, before switch_root).
+ */
+#define HOLD_CRUMB	0xfe0
+#define HOLD_CRUMB_MS	0xfe4
+#define HOLD_CPU1_MS	0xfe8	/* how long CPU1 took to reach the hold page */
+#define CRUMB_MAGIC	0x53980000
+#define CRUMB_FIRE	0x01	/* watchdog started, kernel_restart_prepare() next */
+#define CRUMB_SHUTDOWN	0x02	/* kernel_restart_prepare() returned */
+#define CRUMB_CPU1	0x03	/* CPU1 handed to the hold page (or given up on) */
+#define CRUMB_SMP	0x04	/* machine_shutdown() returned */
+#define CRUMB_IRQOFF	0x05	/* IRQs off, USB DMA and GPU stopped */
+#define CRUMB_OSD	0x06	/* plane 3 switched to 1080p */
+#define CRUMB_STUB	0x07	/* caches flushed, entering the stub */
+#define CRUMB_COPIED	0x08	/* stub: image copied, entering the kernel */
+#define CRUMB_LINUX	0x20
+#define CRUMB_USERSPACE	0x30
+
+/* PDWNC watchdog 0 (as the mainline mt5398_wdt): +0 enable bit 0, +4 counts up at 27 MHz */
+#define PDWNC_WDT_CTRL	((void __iomem *)0xf0028100)
+#define PDWNC_WDT_COUNT	((void __iomem *)0xf0028104)
+#define PDWNC_WDT_RST	(1u << 24)	/* the last reset came from the watchdog */
+
+static bool wdt = true;
+module_param(wdt, bool, 0644);
+MODULE_PARM_DESC(wdt, "start the PDWNC watchdog (~159 s) at the point of no return");
+
+static void __iomem *hold_va;	/* the CPU1 hold page, mapped by hold_check() */
+
+static void crumb(u32 step)
+{
+	if (!hold_va)
+		return;
+	writel(CRUMB_MAGIC | step, hold_va + HOLD_CRUMB);
+	writel(wdt ? readl(PDWNC_WDT_COUNT) / 27000 : 0, hold_va + HOLD_CRUMB_MS);
+	wmb();
+}
+
+static const char *crumb_name(u32 step)
+{
+	switch (step) {
+	case CRUMB_FIRE:	return "hung in kernel_restart_prepare() (LG's shutdown hooks)";
+	case CRUMB_SHUTDOWN:	return "hung parking CPU1";
+	case CRUMB_CPU1:	return "hung in machine_shutdown()";
+	case CRUMB_SMP:		return "hung stopping USB DMA / the GPU";
+	case CRUMB_IRQOFF:	return "hung switching the OSD to 1080p";
+	case CRUMB_OSD:		return "hung flushing caches before the stub";
+	case CRUMB_STUB:	return "hung in the stub (cache/MMU off, image copy)";
+	case CRUMB_COPIED:	return "entered the new kernel, which never reached its SMP setup";
+	case CRUMB_LINUX:	return "the new kernel started, its initramfs never reached switch_root";
+	case CRUMB_USERSPACE:	return "the new kernel reached switch_root (a boot that worked, or a later hang)";
+	}
+	return "unknown step";
+}
+
+/* At insmod: how far did the previous fire get? Then clear the record. */
+static void crumb_report(void)
+{
+	u32 c = readl(hold_va + HOLD_CRUMB), ms = readl(hold_va + HOLD_CRUMB_MS);
+	u32 ctrl = readl(PDWNC_WDT_CTRL);
+
+	if ((c & 0xffff0000) != CRUMB_MAGIC)
+		pr_info("nckexec: last fire: no record (power cycle since, or none yet)%s\n",
+			(ctrl & PDWNC_WDT_RST) ? "; the last reset was the watchdog" : "");
+	else
+		pr_info("nckexec: last fire: step 0x%02x at %u ms (CPU1 parked in %u ms): %s%s\n",
+			c & 0xffff, ms, readl(hold_va + HOLD_CPU1_MS), crumb_name(c & 0xffff),
+			(ctrl & PDWNC_WDT_RST) ? "; the last reset was the watchdog" : "");
+	writel(0, hold_va + HOLD_CRUMB);
+	writel(0, hold_va + HOLD_CRUMB_MS);
+	writel(0, hold_va + HOLD_CPU1_MS);
+}
+
 /* Entered on CPU1 at its PA through the 1:1 map, r0 = the page's PA. No stack. */
 asm(
 "	.pushsection .text\n"
@@ -336,7 +419,6 @@ asm(
 extern const char nckexec_hold[], nckexec_hold_end[];
 
 static u32 hold_pa;			/* from the DTB; 0 = no CPU1 hand-off */
-static void __iomem *hold_va;
 
 static struct task_struct *hold_task;
 
@@ -374,12 +456,13 @@ static void hold_cpu1(void)
 			break;
 		mdelay(1);
 	}
-	if (state == HOLD_WAITING)
-		pr_emerg("nckexec: CPU1 waits in the hold page 0x%08x (%u ms, ACTLR 0x%08x CPSR 0x%08x)\n",
-			 hold_pa, ms, readl(hold_va + HOLD_ACTLR), readl(hold_va + HOLD_CPSR));
-	else
-		pr_emerg("nckexec: CPU1 did not reach the hold page (state 0x%08x): the next kernel "
-			 "will leave it alone\n", state);
+	/*
+	 * No printk here: LG's devices are shut down by now and a printk to its serial console
+	 * can block forever (a fire on 2026-12-01 hung right here, until the watchdog reset).
+	 * The next kernel reports CPU1's state (mach-mt5398/platsmp.c); the wait in ms goes to
+	 * the hold page for the record.
+	 */
+	writel(ms, hold_va + HOLD_CPU1_MS);
 }
 
 extern unsigned int __machine_arch_type;
@@ -393,7 +476,9 @@ extern unsigned int __machine_arch_type;
 #define P_ATAGS	12
 #define P_L2VA	16	/* PL310 virtual base, 0 = no outer cache */
 #define P_L2WAY	20	/* PL310 way mask */
-#define P_SIZE	24
+#define P_CRUMB	24	/* phys of the hold page's progress word, 0 = none */
+#define P_CRUMBV 28	/* written there once the image is copied */
+#define P_SIZE	32
 
 asm(
 "	.pushsection .text\n"
@@ -483,6 +568,11 @@ asm(
 "	bgt	9b\n"
 "	b	8b\n"
 "10:	dsb\n"
+"	ldr	r0, [r12, #24]\n"	/* progress: image copied */
+"	ldr	r1, [r12, #28]\n"
+"	cmp	r0, #0\n"
+"	strne	r1, [r0]\n"
+"	dsb\n"
 "	mov	r0, #0\n"
 "	mcr	p15, 0, r0, c7, c5, 0\n"
 "	mcr	p15, 0, r0, c7, c5, 6\n"
@@ -497,7 +587,7 @@ asm(
 "	.align	2\n"
 "	.global	nckexec_stub_params\n"
 "nckexec_stub_params:\n"
-"	.space	24\n"
+"	.space	32\n"
 "	.global	nckexec_stub_end\n"
 "nckexec_stub_end:\n"
 "	.popsection\n"
@@ -718,7 +808,7 @@ static int hold_check(u32 pa)
 	size_t len = nckexec_hold_end - nckexec_hold;
 
 	if (pa == ~0u || (pa & ~PAGE_MASK) || pa < RAM_HOLE_LO || pa + PAGE_SIZE > TRUSTZONE_LO ||
-	    pfn_valid(pa >> PAGE_SHIFT) || len > HOLD_STATE) {
+	    pfn_valid(pa >> PAGE_SHIFT) || len > HOLD_CRUMB) {
 		pr_err("nckexec: CPU1 hold page 0x%08x unusable (page in the RAM hole below 0x%08lx, "
 		       "stub %u bytes)\n", pa, TRUSTZONE_LO, (unsigned)len);
 		return -EINVAL;
@@ -959,7 +1049,7 @@ static int nckexec_stage(void)
 	const char *base;
 	size_t stub_len = nckexec_stub_end - nckexec_stub;
 	struct seg *sg;
-	u32 *params;
+	u32 *params, hp;
 	unsigned int i, nrej;
 	int alen, ret;
 	__be32 magic = 0;
@@ -1079,6 +1169,9 @@ static int nckexec_stage(void)
 	params[P_ATAGS / 4] = atags_at;
 	params[P_L2VA / 4]  = (u32)l2_base;
 	params[P_L2WAY / 4] = l2_ways;
+	hp = dtb ? dtb_mark(CPU1_HOLD_MARK) : 0;
+	params[P_CRUMB / 4] = (hp && hp != ~0u) ? hp + HOLD_CRUMB : 0;
+	params[P_CRUMBV / 4] = CRUMB_MAGIC | CRUMB_COPIED;
 
 	if (dtb)
 		pr_info("nckexec: DT boot: cmdline comes from the DTB, cmdline=/append= ignored\n");
@@ -1156,11 +1249,20 @@ static int nckexec_fire(void)
 
 	pr_emerg("nckexec: booting staged kernel @0x%08lx\n", load);
 
+	/* point of no return: from here a hang ends in a watchdog reset, not a frozen TV */
+	if (wdt) {
+		writel(0, PDWNC_WDT_COUNT);
+		writel(1, PDWNC_WDT_CTRL);
+	}
+	crumb(CRUMB_FIRE);
 	if (shutdown)
 		p_kernel_restart_prepare(NULL);
+	crumb(CRUMB_SHUTDOWN);
 	if (hold_pa)
 		hold_cpu1();
+	crumb(CRUMB_CPU1);
 	p_machine_shutdown();		/* SMP stop: nothing left to stop */
+	crumb(CRUMB_SMP);
 
 	/*
 	 * The compositor may have flipped (or switched plane 3 off) during shutdown: take the
@@ -1184,6 +1286,9 @@ static int nckexec_fire(void)
 		musb_dma_stop();
 	if (gpustop)
 		sgx_stop();
+	if (wdt)
+		writel(1, PDWNC_WDT_CTRL);	/* in case a shutdown hook turned it off */
+	crumb(CRUMB_IRQOFF);
 
 	/*
 	 * With IRQs off LG's OSD vsync handler can no longer apply a pending flip over ours.
@@ -1197,12 +1302,14 @@ static int nckexec_fire(void)
 		dtb_patch(OSD_RB_COOKIE(1), readl(OSD_PLA3 + 0x24));	/* fetched region w1 */
 		dtb_patch(OSD_RB_COOKIE(2), readl(OSD_SC3 + 0x04));	/* SC3 src size */
 		dtb_patch(OSD_RB_COOKIE(3), readl(OSD_SC3));		/* SC3 control */
+		crumb(CRUMB_OSD);
 	}
 
 	p_setup_mm_for_reboot(0);
 	flush_cache_all();
 	if (outer_cache.flush_all)
 		outer_cache.flush_all();
+	crumb(CRUMB_STUB);	/* uncached mapping: in DRAM already */
 
 	stub = (void (*)(void))virt_to_phys((void *)stub_page);
 	stub();
@@ -1305,6 +1412,12 @@ static int __init nckexec_init(void)
 	if (ret) {
 		pr_err("nckexec: staging '%s' failed: %d\n", image, ret);
 		return ret;
+	}
+	{
+		u32 hp = dtb_mark(CPU1_HOLD_MARK);
+
+		if (hp && hp != ~0u && !hold_check(hp))
+			crumb_report();
 	}
 	pr_info("nckexec: ready; %s, then echo 1 > /sys/module/nckexec/parameters/go\n",
 		dtb_mark(CPU1_HOLD_MARK) ? "CPU1 online (it is parked for the next kernel)" : "offline CPU1");

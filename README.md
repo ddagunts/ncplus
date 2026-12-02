@@ -331,6 +331,17 @@ writes a header of its own. The timing generator is left running, so the panel n
 no kernel code, since the copy overwrites the old kernel. It turns the MMU off, copies the new kernel over
 the old one and enters it.
 
+### If it hangs
+
+A hang from here on used to freeze the TV until a power cycle. Right before the shutdown starts, `nckexec`
+starts the SoC's watchdog with its full range of about 159 s, so a hang now ends in a reset back to LG's
+system; Linux's watchdog driver keeps a running watchdog fed. Each step also leaves a progress word in a
+reserved page that survives that reset (the kernel adds one when it starts, the initramfs one before
+switch_root), and the next `fire.sh` writes how far the last attempt got to `fire-history.log` next to it, with
+a line per step of its own. One cause found that way: a log message from `nckexec` after LG's devices were
+shut down could block forever on LG's serial console. `nckexec` no longer logs anything after the shutdown.
+LG's shutdown hooks themselves take about 80 s, most of the time a jump takes.
+
 ### In Linux
 
 The display driver ([mt5398_osd.c](src/mainline/kernel/drivers/gpu/drm/tiny/mt5398_osd.c)) takes over the

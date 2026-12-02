@@ -126,6 +126,9 @@ debian() {
 		{ echo "$sgx_action" > "$sgx_dev/action"; } 2>&1 | log
 		log < "$sgx_dev/report"
 	fi
+	# nckexec's fire progress word in the CPU1 hold page (cpu-hold@3e100000 + 0xfe0): this
+	# boot reached switch_root; the next fire.sh reports it
+	devmem 0x3e100fe0 32 0x53980030 2>/dev/null
 	if [ "${REBOOT_ARG:-0}" = 0 ]; then
 		say "=== switch_root to Debian $ver (systemd), staying (reboot to return to stock)"
 	else

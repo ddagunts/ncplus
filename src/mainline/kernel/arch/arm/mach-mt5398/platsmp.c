@@ -32,6 +32,9 @@
 #define HOLD_CPSR	0xffc
 #define HOLD_WAITING	0x5398c1a0
 #define HOLD_RELEASED	0x5398c1e0
+/* nckexec's fire progress word (see nckexec.c): this kernel got as far as its SMP setup */
+#define HOLD_CRUMB	0xfe0
+#define CRUMB_LINUX	0x53980020
 
 static void __iomem *hold;
 
@@ -53,8 +56,10 @@ static void __init mt5398_smp_prepare_cpus(unsigned int max_cpus)
 	np = of_find_compatible_node(NULL, NULL, "netcast,mt5398-cpu-hold");
 	hold = of_iomap(np, 0);
 	of_node_put(np);
-	if (hold)
+	if (hold) {
+		writel(CRUMB_LINUX, hold + HOLD_CRUMB);
 		state = readl(hold + HOLD_STATE);
+	}
 	if (state != HOLD_WAITING) {
 		pr_warn("mt5398-smp: CPU1 is not in the hold page (%s, state 0x%08x): CPU0 only\n",
 			hold ? "mapped" : "no hold node", state);

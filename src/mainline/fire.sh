@@ -22,6 +22,11 @@
 # (fire.log says so); if nckexec then refuses, the old rate is put back. "probe" only
 # reports the rate.
 #
+# fire-history.log (next to this script) gets a line per step, synced at once: after a TV
+# that froze, it shows how far fire.sh got. nckexec starts the watchdog at the point of no
+# return, so a hang after that resets the TV into LG's software in about 2.5 min; the next
+# run then adds nckexec's "last fire" line (how far that fire got, kept in the RAM hole).
+#
 # WARNING: never boot a different (non-stock) kernel on a TV that doesn't pass ncpreflight.
 # A kernel that misbehaves can leave it permanently unbootable. This script refuses unless
 # ncpreflight says ok; don't bypass it.
@@ -30,6 +35,15 @@ MODE=${1:-}
 case "$MODE" in probe|go) ;; *) echo "usage: fire.sh probe|go" >&2; exit 2;; esac
 HZ=${NETCAST_HZ:-60}
 case "$HZ" in 60|50|keep) ;; *) echo "fire.sh: NETCAST_HZ must be 60, 50 or keep" >&2; exit 2;; esac
+HIST="$K/fire-history.log"
+hist() {
+	echo "$(date '+%F %T') up $(cut -d' ' -f1 /proc/uptime)s $MODE: $*" >> "$HIST"
+	sync
+}
+if [ -f "$HIST" ] && [ "$(wc -l < "$HIST")" -gt 400 ]; then
+	tail -n 200 "$HIST" > "$HIST.tmp" && mv "$HIST.tmp" "$HIST"
+fi
+hist "start"
 for f in nckexec.ko Image mt5398-lg-netcast.dtb; do
 	[ -s "$K/$f" ] || { echo "fire.sh: missing $K/$f" >&2; exit 1; }
 done
@@ -66,6 +80,7 @@ save_log() {
 	[ -f $RATELOG ] && cat $RATELOG >> "$K/fire.log"
 }
 undo() {
+	hist "${1:-gave up}"
 	[ -n "$FORCED" ] && "$NCRATE" release "$FORCED" >> $RATELOG 2>&1
 	[ -n "$SPLASH" ] && kill "$SPLASH" 2>/dev/null	# SIGTERM: libnc unregisters cleanly
 	save_log
@@ -83,6 +98,7 @@ if ! insmod "$K/nckexec.ko" image="$K/Image" dtb="$K/mt5398-lg-netcast.dtb"; the
 	undo
 	exit 1
 fi
+hist "$(dmesg | sed -n 's/.*nckexec: \(last fire: .*\)/\1/p' | tail -n 1)"
 GO=/sys/module/nckexec/parameters/go
 READY=/tmp/ncboot.ready
 
@@ -131,6 +147,7 @@ set_rate() {
 
 give_up() {
 	echo "fire.sh: $1" >&2
+	hist "$1"
 	echo dump > $GO 2>/dev/null		# while the splash is still up
 	undo
 	tail -8 "$K/fire.log" >&2
@@ -149,13 +166,15 @@ if ! echo layer > $GO 2>/dev/null; then
 		exit 1
 	fi
 	echo dump > $GO 2>/dev/null		# the screen fire.sh was started from
+	hist "no app on screen: starting the ncboot splash"
 	start_splash || give_up "no splash"
+	hist "splash up"
 	wait_layer || give_up "ncboot is up but LG's layer is on neither plane 3 nor plane 2:"
 fi
 if [ "$MODE" = probe ]; then
 	echo probe > $GO
 	[ -n "$NCRATE" ] && "$NCRATE" status > $RATELOG 2>&1
-	undo
+	undo "probe done"
 	cat "$K/fire.log"
 	exit 0
 fi
@@ -164,7 +183,7 @@ if [ "$HZ" != keep ]; then
 	wait_layer || give_up "LG's layer is gone after the rate change:"
 fi
 save_log
-sync
+hist "go"
 sleep 1
 echo 1 > $GO
 # Only reached if nckexec refused before shutting anything down.
