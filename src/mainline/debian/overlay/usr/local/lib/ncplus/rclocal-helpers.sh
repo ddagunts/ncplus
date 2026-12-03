@@ -23,15 +23,16 @@ media_folder() {
 # media_key <key> <action>: what a key does in the Media Center
 #   keys: red green yellow blue, and guide tv favourites
 #   actions: backlight (screen off; any key turns it back on), screentimer (screen off after
-#            5, 10, 15 or 30 minutes without a key; each press picks the next), exit (to the
-#            desktop), home (its top menu), playpause, none
+#            5, 10, 15 or 30 minutes without a key; each press picks the next), visualizer
+#            (the next of Bars, Scope, Mirror, Fire, Cycle, Off), exit (to the desktop), home
+#            (its top menu), playpause, none
 media_key() {
 	case "$1" in
 	red|green|yellow|blue|guide|tv|favourites) ;;
 	*) echo "media_key: no key \"$1\"" >&2; return 1 ;;
 	esac
 	case "$2" in
-	backlight|screentimer|exit|home|playpause|none) printf 'key\t%s\t%s\n' "$1" "$2" >> "$NCPLUS_MEDIA_CONF" ;;
+	backlight|screentimer|visualizer|exit|home|playpause|none) printf 'key\t%s\t%s\n' "$1" "$2" >> "$NCPLUS_MEDIA_CONF" ;;
 	*) echo "media_key: no action \"$2\"" >&2; return 1 ;;
 	esac
 }

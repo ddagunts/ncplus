@@ -46,8 +46,10 @@ bt_connected() {
 #   media_key <key> <action>: keys red green yellow blue (and guide tv favourites);
 #     actions backlight (screen off; any key turns it back on), screentimer (screen off after
 #     5, 10, 15 or 30 minutes without a key: each press picks the next, and it remembers),
+#     visualizer (Bars, Scope, Mirror, Fire, Cycle or Off: each press picks the next),
 #     exit, home, playpause, none. Unless you say otherwise Red is backlight, Green is
-#     screentimer and Blue is exit. A dark screen lights for 30 seconds when the song changes.
+#     screentimer, Yellow is visualizer and Blue is exit. A dark screen lights for 30 seconds
+#     when the song changes.
 #media_center off
 #media_folder Music "/mnt/share/My Music"
 #media_folder Movies /mnt/share/Movies

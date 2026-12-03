@@ -278,7 +278,7 @@ and all of `/mnt`. Each folder lists its folders and files as they are, with not
 - Arrows and OK to choose. Back goes up, Home goes to the top menu. Play on a folder plays its music.
 - Music: OK pauses, left/right seek 10 s, CH+/CH- or the rewind/forward keys change the song. A folder plays
   in order, file name order. Now Playing shows the album art (the picture in the file's tags, or `cover.jpg`,
-  `folder.jpg` or another picture in the folder) and a spectrum visualizer.
+  `folder.jpg` or another picture in the folder) and a visualizer.
 - Movies: on the video plane, with no controls on screen. OK pauses, left/right seek 10 s, up/down 1 minute,
   Back stops. If no frame reaches the screen in the first seconds (a codec the TV can't decode in hardware
   and the CPU can't keep up with), it stops and says why. What played each movie (decoder, picture format,
@@ -286,6 +286,14 @@ and all of `/mnt`. Each folder lists its folders and files as they are, with not
 - Red turns the screen off; any key turns it back on. Green is the screen timer: each press picks the next of
   off, 5, 10, 15 and 30 minutes without a key, after which the screen turns off (never during a movie). A dark
   screen lights for 30 seconds when the song changes.
+- Yellow picks the visualizer: Bars (a rainbow spectrum), Scope (the waveform, as in WinAmp), Mirror (bars from
+  the middle out), Fire (a spectrogram scrolling by in flame colours), Cycle (a new one every 20 seconds) or Off.
+  It remembers.
+- Up on Now Playing shows full-screen visuals in the manner of WinAmp's AVS and MilkDrop: Vortex, Starfield,
+  Kaleidoscope, Lava lamp, Pulse and Tunnel, moving with the music (the bass, the beat and the waveform). Yellow
+  picks one or Cycle (a new one every 30 seconds, the first time's choice), Up/Down go to the previous/next,
+  Info shows the song again, and Back returns. OK, seek and the track keys work as in Now Playing, and the
+  screen timer waits.
 - Blue (or Exit) asks, then goes back to the desktop. Its desktop icon, or Home on the remote, brings it back.
 
 In the boot script, `media_center off` stops it starting at boot, `media_folder <name> <path>` puts your own

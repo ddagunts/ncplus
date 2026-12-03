@@ -14,7 +14,7 @@ rc.local can call (/usr/local/lib/ncplus/rclocal-helpers.sh). One tab-separated 
     autostart  on|off
     folder     <name>  <path>                          (none: /mnt/share and /mnt)
     key        red|green|yellow|blue|guide|tv|favourites  <action>   (ACTIONS below)
-The screen timer's setting is kept in ~/.config/ncplus/media-state.
+The screen timer's and the visualizer's settings are kept in ~/.config/ncplus/media-state.
 
 Playback is GStreamer's playbin, as in Parole: H.264 is decoded by mt5398-vdec and shown full
 screen on the video plane by netcastsink (the kernel turns the desktop off meanwhile, so
@@ -25,7 +25,9 @@ The panel's volume plugin grabs the media keys (Play, ...) and sends them to MPR
 so the player is also on D-Bus as org.mpris.MediaPlayer2.ncplus_media.
 """
 import colorsys
+import math
 import os
+import random
 import re
 import subprocess
 import sys
@@ -59,8 +61,18 @@ ART = 440			# album art, pixels square
 IMAGE_EXT = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'}
 ART_NAMES = ('cover', 'folder', 'front', 'albumart', 'album')	# preferred, in this order
 SPECTRUM_BANDS = 256		# the spectrum element's bands, grouped into VIZ_BARS
-VIZ_BARS = 16
 VIZ_INTERVAL = 50		# ms between spectrum updates
+VIZ_STYLES = [('bars', 'Bars'), ('scope', 'Scope'), ('mirror', 'Mirror'), ('fire', 'Fire')]
+VIZ_CHOICES = [v for v, _ in VIZ_STYLES] + ['cycle', 'off']	# what Yellow steps through
+VIZ_NAMES = dict(VIZ_STYLES, cycle='Cycle', off='Off')
+VIZ_CYCLE = 20			# s of each style in Cycle
+FULL_PATTERNS = [('vortex', 'Vortex'), ('stars', 'Starfield'), ('kaleido', 'Kaleidoscope'),
+		 ('lava', 'Lava lamp'), ('rings', 'Pulse'), ('tunnel', 'Tunnel')]
+FULL_CHOICES = [p for p, _ in FULL_PATTERNS] + ['cycle']	# what Yellow steps through there
+FULL_NAMES = dict(FULL_PATTERNS, cycle='Cycle')
+FULL_CYCLE = 30			# s of each full-screen pattern in Cycle
+FULL_W, FULL_H = 480, 270	# the full-screen visuals' own size: X scales it to the screen
+SCOPE_FRAMES = 576		# samples across the scope (13 ms at 44.1 kHz), every other drawn
 NO_PICTURE_AFTER = 8		# s of movie with no frame shown: say why and stop
 EXIT_REMOTE = 3		# a second copy handed over to the running one: the wrapper leaves things be
 
@@ -86,12 +98,13 @@ KEYCODES = {
 }
 COLOURS = [('red', '#e5534b'), ('green', '#57ab5a'), ('yellow', '#e0b03a'), ('blue', '#4a8fe7')]
 BINDABLE = [c for c, _ in COLOURS] + ['guide', 'tv', 'favourites']
-DEFAULT_KEYS = {'red': 'backlight', 'green': 'screentimer', 'blue': 'exit'}
+DEFAULT_KEYS = {'red': 'backlight', 'green': 'screentimer', 'yellow': 'visualizer', 'blue': 'exit'}
 
 # action name -> button label; what each does is MediaCenter.act_<name>
 ACTIONS = {
 	'backlight': 'Screen off',
 	'screentimer': 'Screen timer',	# off, 5, 10, 15, 30 min: the button shows which
+	'visualizer': 'Visualizer',	# VIZ_CHOICES: the button shows which
 	'exit': 'Exit to desktop',
 	'home': 'Top menu',
 	'playpause': 'Play / Pause',
@@ -272,48 +285,106 @@ class ArtView(Gtk.DrawingArea):
 		return False
 
 
+def log_edges(n, lo=1, hi=SPECTRUM_BANDS * 0.8):
+	"""n log-spaced groups of the spectrum's bands (~ 86 Hz .. 17 kHz at 44.1 kHz), at least
+	one band each."""
+	edges = []
+	for i in range(n + 1):
+		e = int(round(lo * (hi / lo) ** (i / n)))
+		edges.append(max(e, edges[-1] + 1) if edges else e)
+	return edges
+
+
+def fire_palette(n=64):
+	"""The page's background, then dark red, orange, yellow and white."""
+	stops = [(0.0, (0.05, 0.07, 0.09)), (0.25, (0.45, 0.02, 0.02)), (0.5, (0.9, 0.25, 0.02)),
+		 (0.75, (1.0, 0.75, 0.1)), (1.0, (1.0, 1.0, 0.9))]
+	pal = []
+	for i in range(n):
+		t = i / (n - 1)
+		for (t0, c0), (t1, c1) in zip(stops, stops[1:]):
+			if t <= t1:
+				f = (t - t0) / (t1 - t0)
+				pal.append(tuple(a + (b - a) * f for a, b in zip(c0, c1)))
+				break
+	return pal
+
+
 class Visualizer(Gtk.DrawingArea):
-	"""Spectrum bars from GStreamer's spectrum element (SPECTRUM_BANDS linear bands, shown as
-	VIZ_BARS log-spaced bars)."""
+	"""Music visualizers in the WinAmp manner, from GStreamer's spectrum element
+	(SPECTRUM_BANDS linear bands, grouped log-spaced) and the sound itself (set_wave):
+	    bars    rainbow spectrum bars with falling peaks, bass on the left
+	    scope   an oscilloscope: the waveform as a glowing line in shifting colours
+	    mirror  bars from the middle out, bass in the centre, mirrored up and down
+	    fire    a spectrogram scrolling to the left, bass at the bottom, in flame colours
+	Cycle (VIZ_CYCLE s each) is set_style(..., cycle=True)."""
+
+	BARS = {'bars': 16, 'mirror': 20, 'fire': 50, 'scope': 0}
+	FIRE_COL = 4			# px of the fire per update: ~ 20 s across the screen
 
 	def __init__(self):
 		super().__init__()
-		self.levels = [0.0] * VIZ_BARS
-		self.peaks = [0.0] * VIZ_BARS
-		lo, hi = 1, SPECTRUM_BANDS * 0.8	# ~ 86 Hz .. 17 kHz at 44.1 kHz
-		self.edges = []
-		for i in range(VIZ_BARS + 1):	# log-spaced, at least one band each
-			e = int(round(lo * (hi / lo) ** (i / VIZ_BARS)))
-			self.edges.append(max(e, self.edges[-1] + 1) if self.edges else e)
-		# a rainbow from red (bass) to violet (treble): (bottom, top) colour of each bar
-		self.colours = []
-		for i in range(VIZ_BARS):
-			hue = 0.83 * i / (VIZ_BARS - 1)
+		self.style = 'bars'
+		self.cycle = False
+		self.cycle_at = 0
+		self.edges = {s: log_edges(n) for s, n in self.BARS.items() if n}
+		self.colours = []	# bars: (bottom, top) colour of each, red (bass) to violet (treble)
+		for i in range(self.BARS['bars']):
+			hue = 0.83 * i / (self.BARS['bars'] - 1)
 			self.colours.append((colorsys.hsv_to_rgb(hue, 0.95, 0.9),
 					     colorsys.hsv_to_rgb((hue + 0.07) % 1, 0.55, 1.0)))
+		self.palette = fire_palette()
+		self.fire = None	# the fire's ring: an image as wide as the area
+		self.fire_x = 0		# where its next column goes
+		self.wave = None
+		self.clear()
 		self.connect('draw', self.on_draw)
+
+	def set_style(self, style, cycle=False):
+		self.cycle = cycle
+		self.cycle_at = time.monotonic() + VIZ_CYCLE
+		if style != self.style:
+			self.style = style
+			self.clear()
+
+	def clear(self):
+		n = self.BARS[self.style]
+		self.levels = [0.0] * n
+		self.peaks = [0.0] * n
+		self.wave = None
+		self.fire = None
+		self.queue_draw()
 
 	def feed(self, mags):
 		if len(mags) < SPECTRUM_BANDS:
 			return
-		for i in range(VIZ_BARS):
-			a = self.edges[i]
-			b = self.edges[i + 1]
-			v = min(1.0, max(0.0, (max(mags[a:b]) + 72) / 62))
-			self.levels[i] = max(v, self.levels[i] * 0.75)
-			self.peaks[i] = max(self.levels[i], self.peaks[i] - 0.02)
+		if self.cycle and time.monotonic() >= self.cycle_at:
+			i = [s for s, _ in VIZ_STYLES].index(self.style)
+			self.set_style(VIZ_STYLES[(i + 1) % len(VIZ_STYLES)][0], cycle=True)
+		edges = self.edges.get(self.style)
+		if edges:
+			fall = 0.6 if self.style == 'fire' else 0.75
+			for i in range(len(self.levels)):
+				v = min(1.0, max(0.0, (max(mags[edges[i]:edges[i + 1]]) + 72) / 62))
+				self.levels[i] = max(v, self.levels[i] * fall)
+				self.peaks[i] = max(self.levels[i], self.peaks[i] - 0.02)
+			if self.style == 'fire':
+				self.fire_column()
 		self.queue_draw()
 
-	def clear(self):
-		self.levels = [0.0] * VIZ_BARS
-		self.peaks = [0.0] * VIZ_BARS
-		self.queue_draw()
+	def set_wave(self, wave):
+		"""Samples of the sound playing now, -1 .. 1."""
+		if self.style == 'scope':
+			self.wave = wave
 
 	def on_draw(self, w, cr):
 		a = self.get_allocation()
+		getattr(self, 'draw_' + self.style)(cr, a.width, a.height, time.monotonic())
+		return False
+
+	def draw_bars(self, cr, w, h, now):
 		gap = 18
-		bw = (a.width - gap * (VIZ_BARS - 1)) / VIZ_BARS
-		h = a.height
+		bw = (w - gap * (len(self.levels) - 1)) / len(self.levels)
 		top = h - 10
 		for i, (v, pk) in enumerate(zip(self.levels, self.peaks)):
 			x = i * (bw + gap)
@@ -330,7 +401,365 @@ class Visualizer(Gtk.DrawingArea):
 				cr.rectangle(x, h - pk * top - 8, bw, 5)
 				cr.set_source_rgb(*hi)
 				cr.fill()
+
+	def draw_mirror(self, cr, w, h, now):
+		n = len(self.levels)
+		gap = 10
+		bw = (w - gap * (2 * n - 1)) / (2 * n)
+		mid = h / 2
+		shift = now * 0.04		# the colours turn slowly
+		for i, v in enumerate(self.levels):
+			bh = max(4.0, v * (h - 4))
+			r, g, b = colorsys.hsv_to_rgb((shift + i / (2 * n)) % 1, 0.85, 0.6 + 0.4 * v)
+			cr.set_source_rgb(r, g, b)
+			for x in (w / 2 + gap / 2 + i * (bw + gap), w / 2 - gap / 2 - bw - i * (bw + gap)):
+				rounded(cr, x, mid - bh / 2, bw, bh, min(6, bw / 2, bh / 2))
+				cr.fill()
+
+	def draw_scope(self, cr, w, h, now):
+		mid = h / 2
+		wave = self.wave or [0.0, 0.0]
+		step = w / (len(wave) - 1)
+		amp = (mid - 3) * 1.4
+		cr.move_to(0, mid - max(-mid, min(mid, wave[0] * amp)))
+		for i in range(1, len(wave)):
+			cr.line_to(i * step, mid - max(-mid, min(mid, wave[i] * amp)))
+		hues = [colorsys.hsv_to_rgb((now * 0.08 + k / 6) % 1, 0.8, 1.0) for k in range(7)]
+		glow = cairo.LinearGradient(0, 0, w, 0)	# a rainbow across, turning
+		line = cairo.LinearGradient(0, 0, w, 0)
+		for k, c in enumerate(hues):
+			glow.add_color_stop_rgba(k / 6, *c, 0.25)
+			line.add_color_stop_rgb(k / 6, *c)
+		cr.set_line_join(cairo.LINE_JOIN_ROUND)
+		cr.set_antialias(cairo.ANTIALIAS_FAST)	# half the time of the default, looks the same
+		cr.set_source(glow)
+		cr.set_line_width(9)
+		cr.stroke_preserve()
+		cr.set_source(line)
+		cr.set_line_width(3)
+		cr.stroke()
+
+	def fire_column(self):
+		a = self.get_allocation()
+		if a.width < 10 or a.height < 10:
+			return
+		if self.fire is None or self.fire.get_width() != a.width or self.fire.get_height() != a.height:
+			self.fire = cairo.ImageSurface(cairo.FORMAT_RGB24, a.width, a.height)
+			cr = cairo.Context(self.fire)
+			cr.set_source_rgb(*self.palette[0])
+			cr.paint()
+			self.fire_x = 0
+		cr = cairo.Context(self.fire)
+		n = len(self.levels)
+		bh = a.height / n
+		top = len(self.palette) - 1
+		for j, v in enumerate(self.levels):
+			cr.set_source_rgb(*self.palette[int(v * top)])
+			cr.rectangle(self.fire_x, a.height - (j + 1) * bh, self.FIRE_COL, bh + 1)
+			cr.fill()
+		self.fire_x += self.FIRE_COL
+		if self.fire_x + self.FIRE_COL > a.width:
+			self.fire_x = 0
+
+	def draw_fire(self, cr, w, h, now):
+		if self.fire is None:
+			return
+		# the ring: what is right of the next column is older, shown first
+		p = self.fire_x
+		cr.set_source_surface(self.fire, w - p, 0)
+		cr.paint()
+		cr.set_source_surface(self.fire, -p, 0)
+		cr.rectangle(0, 0, w - p, h)
+		cr.fill()
+
+
+class FullViz(Gtk.DrawingArea):
+	"""The full-screen visuals, in the manner of WinAmp's AVS and MilkDrop: each frame is drawn
+	at FULL_W x FULL_H, on top of the last frame zoomed, turned and faded a little (the trails
+	and tunnels come from that), and X scales it up to the screen. A frame per spectrum update
+	(VIZ_INTERVAL); the scope's samples come with set_wave."""
+
+	def __init__(self):
+		super().__init__()
+		self.front = cairo.ImageSurface(cairo.FORMAT_RGB24, FULL_W, FULL_H)
+		self.back = cairo.ImageSurface(cairo.FORMAT_RGB24, FULL_W, FULL_H)
+		self.pattern = FULL_PATTERNS[0][0]
+		self.cycle = False
+		self.cycle_at = 0
+		self.edges = log_edges(32)
+		self.levels = [0.0] * 32
+		self.bass = self.mid = self.treble = 0.0
+		self.bass_avg = 0.0
+		self.beat_at = 0.0
+		self.beat = False
+		self.wave = None
+		self.t = 0.0			# s of frames drawn: the patterns' own clock
+		self.stars = []
+		self.rings = []
+		self.name = ''			# the pattern's name, shown for a moment
+		self.name_until = 0
+		self.song = ('', '')		# title and artist, shown for a moment
+		self.song_until = 0
+		self.connect('draw', self.on_draw)
+
+	def set_pattern(self, pattern, cycle=False):
+		self.cycle = cycle
+		self.cycle_at = time.monotonic() + FULL_CYCLE
+		self.pattern = pattern
+		self.name = FULL_NAMES[pattern] + ('   (Cycle)' if cycle else '')
+		self.name_until = time.monotonic() + 3
+		self.stars = []
+		self.rings = []
+
+	def step(self, d):
+		names = [p for p, _ in FULL_PATTERNS]
+		self.set_pattern(names[(names.index(self.pattern) + d) % len(names)], self.cycle)
+
+	def announce(self, title, artist):
+		self.song = (title, artist)
+		self.song_until = time.monotonic() + 5
+
+	def set_wave(self, wave):
+		self.wave = wave
+
+	def feed(self, mags):
+		if len(mags) < SPECTRUM_BANDS:
+			return
+		now = time.monotonic()
+		if self.cycle and now >= self.cycle_at:
+			self.step(1)
+		e = self.edges
+		lv = self.levels
+		for i in range(32):
+			v = min(1.0, max(0.0, (max(mags[e[i]:e[i + 1]]) + 70) / 60))
+			lv[i] = max(v, lv[i] * 0.7)
+		self.bass = sum(lv[0:4]) / 4
+		self.mid = sum(lv[8:18]) / 10
+		self.treble = sum(lv[20:32]) / 12
+		# a beat: the energy below ~260 Hz well above its average of the last second or so
+		energy = sum(10 ** (m / 10) for m in mags[0:3])
+		self.beat = (energy > 1.6 * self.bass_avg and energy > 1e-5 and
+			     now - self.beat_at > 0.25)
+		if self.beat:
+			self.beat_at = now
+		self.bass_avg = self.bass_avg * 0.92 + energy * 0.08
+		self.t += VIZ_INTERVAL / 1000
+		self.frame()
+		self.queue_draw()
+
+	def clear(self):
+		for s in (self.front, self.back):
+			cr = cairo.Context(s)
+			cr.set_source_rgb(0, 0, 0)
+			cr.paint()
+		self.levels = [0.0] * 32
+		self.wave = None
+		self.queue_draw()
+
+	def frame(self):
+		W, H = FULL_W, FULL_H
+		cr = cairo.Context(self.back)
+		cr.set_source_rgb(0, 0, 0)
+		cr.paint()
+		zoom, turn, keep = getattr(self, 'move_' + self.pattern)()
+		cr.save()
+		cr.translate(W / 2, H / 2)
+		cr.rotate(turn)
+		cr.scale(zoom, zoom)
+		cr.translate(-W / 2, -H / 2)
+		cr.set_source_surface(self.front, 0, 0)
+		cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+		cr.paint_with_alpha(keep)
+		cr.restore()
+		getattr(self, 'draw_' + self.pattern)(cr, W, H)
+		self.front, self.back = self.back, self.front
+
+	def hue(self, offset=0.0, s=0.85, v=1.0):
+		return colorsys.hsv_to_rgb((self.t * 0.05 + offset) % 1, s, v)
+
+	def wave_or_levels(self, n):
+		"""n values -1..1: the scope's samples, or (without them) the spectrum, mirrored."""
+		w = self.wave
+		if w and len(w) >= n:
+			k = len(w) / n
+			return [max(-1.0, min(1.0, w[int(i * k)] * 1.6)) for i in range(n)]
+		lv = self.levels
+		return [lv[int(abs(i - n / 2) / (n / 2) * 31)] * (1 if i % 2 else -1) for i in range(n)]
+
+	# ---- the patterns: move_<name>() -> (zoom, turn, how much of the last frame stays),
+	#      draw_<name>(cr, W, H) on top of it
+
+	def move_vortex(self):
+		return 1.03 + 0.05 * self.bass, 0.012 + 0.04 * self.mid, 0.94
+
+	def draw_vortex(self, cr, W, H):
+		"""A ring that is the waveform, spiralling out."""
+		w = self.wave_or_levels(96)
+		r0 = 28 + 40 * self.bass
+		for i, v in enumerate(w + w[:1]):
+			a = i / 96 * 2 * math.pi
+			r = r0 + v * 26
+			(cr.line_to if i else cr.move_to)(W / 2 + r * math.cos(a), H / 2 + r * math.sin(a))
+		cr.set_source_rgb(*self.hue())
+		cr.set_line_width(2 + 3 * self.beat)
+		cr.stroke()
+
+	def move_stars(self):
+		return 1.0, 0.0, 0.7
+
+	def draw_stars(self, cr, W, H):
+		"""Flying through stars, faster with the bass."""
+		speed = 0.012 + 0.07 * self.bass + 0.05 * self.beat
+		while len(self.stars) < 160:
+			self.stars.append([random.uniform(-1, 1), random.uniform(-1, 1), random.uniform(0.2, 1.0)])
+		cx, cy, k = W / 2, H / 2, W * 0.3
+		near, far = [], []
+		for s in self.stars:
+			x, y, z = s
+			z2 = z - speed
+			if z2 <= 0.02:
+				s[:] = [random.uniform(-1, 1), random.uniform(-1, 1), 1.0]
+				continue
+			s[2] = z2
+			a = (cx + x / z * k, cy + y / z * k, cx + x / z2 * k, cy + y / z2 * k)
+			if not (0 <= a[2] < W and 0 <= a[3] < H):
+				s[:] = [random.uniform(-1, 1), random.uniform(-1, 1), 1.0]
+				continue
+			(near if z2 < 0.4 else far).append(a)
+		for group, width, light in ((far, 1.0, 0.55), (near, 2.0, 1.0)):
+			for x0, y0, x1, y1 in group:
+				cr.move_to(x0, y0)
+				cr.line_to(x1, y1)
+			r, g, b = self.hue(0.5, s=0.35 * self.treble + 0.1, v=light)
+			cr.set_source_rgb(r, g, b)
+			cr.set_line_width(width)
+			cr.stroke()
+
+	def move_kaleido(self):
+		return 0.97, 0.02 + 0.03 * self.bass, 0.9
+
+	def draw_kaleido(self, cr, W, H):
+		"""The spectrum as spikes in six mirrored slices, flowing inwards."""
+		cr.save()
+		cr.translate(W / 2, H / 2)
+		cr.set_line_width(3)
+		cr.set_line_cap(cairo.LINE_CAP_ROUND)
+		for seg in range(6):
+			cr.save()
+			cr.rotate(seg * math.pi / 3)
+			if seg % 2:
+				cr.scale(1, -1)
+			for i in range(0, 32, 2):
+				v = self.levels[i]
+				if v < 0.05:
+					continue
+				a = (i / 32) * math.pi / 3
+				r0, r1 = 30 + 60 * self.levels[i + 1], 40 + v * 110
+				cr.move_to(r0 * math.cos(a), r0 * math.sin(a))
+				cr.line_to(r1 * math.cos(a), r1 * math.sin(a))
+				cr.set_source_rgb(*self.hue(i / 40))
+				cr.stroke()
+			cr.restore()
+		cr.restore()
+
+	def move_lava(self):
+		return 1.01, 0.0, 0.85
+
+	def draw_lava(self, cr, W, H):
+		"""Glowing blobs drifting about, swelling with their part of the sound."""
+		cr.set_operator(cairo.OPERATOR_ADD)
+		t = self.t
+		for i in range(5):
+			x = W / 2 + math.sin(t * (0.31 + 0.07 * i) + i * 1.3) * W * 0.38
+			y = H / 2 + math.cos(t * (0.23 + 0.05 * i) + i * 2.1) * H * 0.38
+			v = sum(self.levels[i * 6:i * 6 + 6]) / 6
+			r = 18 + 70 * v
+			c = self.hue(i / 5, s=0.9, v=0.35 + 0.4 * v)
+			g = cairo.RadialGradient(x, y, 0, x, y, r)
+			g.add_color_stop_rgb(0, *c)
+			g.add_color_stop_rgb(1, 0, 0, 0)
+			cr.set_source(g)
+			cr.arc(x, y, r, 0, 2 * math.pi)
+			cr.fill()
+		cr.set_operator(cairo.OPERATOR_OVER)
+
+	def move_rings(self):
+		return 1.0, 0.0, 0.8
+
+	def draw_rings(self, cr, W, H):
+		"""A sun with the spectrum for rays, sending out a ring at each beat."""
+		cx, cy = W / 2, H / 2
+		r0 = 22 + 26 * self.bass
+		if self.beat:
+			self.rings.append([r0, self.t])
+		cr.set_line_width(3)
+		for ring in self.rings:
+			ring[0] += 5
+			cr.arc(cx, cy, ring[0], 0, 2 * math.pi)
+			cr.set_source_rgb(*self.hue(ring[1] * 0.3, v=max(0.0, 1 - ring[0] / 280)))
+			cr.stroke()
+		self.rings = [r for r in self.rings if r[0] < 280]
+		cr.set_line_width(4)
+		for i in range(32):
+			for side in (1, -1):	# bass at the top, treble at the bottom, mirrored
+				aa = -math.pi / 2 + side * (i + 0.5) / 32 * math.pi
+				r1 = r0 + 6 + self.levels[i] * 90
+				cr.move_to(cx + (r0 + 4) * math.cos(aa), cy + (r0 + 4) * math.sin(aa))
+				cr.line_to(cx + r1 * math.cos(aa), cy + r1 * math.sin(aa))
+			cr.set_source_rgb(*self.hue(i / 32))
+			cr.stroke()
+		cr.arc(cx, cy, r0, 0, 2 * math.pi)
+		cr.set_source_rgb(*self.hue(0.1, s=0.6))
+		cr.fill()
+
+	def move_tunnel(self):
+		return 1.07, 0.006 * math.sin(self.t * 0.7), 0.93
+
+	def draw_tunnel(self, cr, W, H):
+		"""The waveform across the middle, carried outwards: a tunnel of sound."""
+		w = self.wave_or_levels(80)
+		x0, span = W * 0.3, W * 0.4
+		for i, v in enumerate(w):
+			(cr.line_to if i else cr.move_to)(x0 + span * i / 79, H / 2 + v * H * 0.12)
+		cr.set_source_rgb(*self.hue())
+		cr.set_line_width(2)
+		cr.stroke()
+		if self.beat:
+			cr.rectangle(W * 0.35, H * 0.35, W * 0.3, H * 0.3)
+			cr.set_source_rgb(*self.hue(0.5))
+			cr.stroke()
+
+	def on_draw(self, w, cr):
+		a = self.get_allocation()
+		cr.save()
+		cr.scale(a.width / FULL_W, a.height / FULL_H)
+		cr.set_source_surface(self.front, 0, 0)
+		cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+		cr.set_operator(cairo.OPERATOR_SOURCE)	# a copy, not a blend: a third of the time
+		cr.paint()
+		cr.restore()
+		now = time.monotonic()
+		cr.select_font_face('DejaVu Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+		if now < self.name_until:
+			self.text(cr, self.name, 60, 90, 40, min(1.0, self.name_until - now))
+		if now < self.song_until:
+			alpha = min(1.0, self.song_until - now)
+			self.text(cr, self.song[0], 60, a.height - 110, 52, alpha)
+			self.text(cr, self.song[1], 60, a.height - 50, 36, alpha * 0.8)
 		return False
+
+	@staticmethod
+	def text(cr, s, x, y, size, alpha):
+		if not s:
+			return
+		cr.set_font_size(size)
+		cr.move_to(x + 3, y + 3)
+		cr.text_path(s)
+		cr.set_source_rgba(0, 0, 0, alpha * 0.7)
+		cr.fill()
+		cr.move_to(x, y)
+		cr.set_source_rgba(1, 1, 1, alpha)
+		cr.show_text(s)
 
 
 def natural_key(name):
@@ -386,13 +815,17 @@ def default_folders(share='/mnt/share', drives='/mnt'):
 
 
 def load_state():
-	st = {'screen_timer': 0}
+	st = {'screen_timer': 0, 'visualizer': 'bars', 'fullscreen': 'cycle'}
 	try:
 		with open(STATE, encoding='utf-8') as f:
 			for ln in f.read().splitlines():
 				k, _, v = ln.partition('\t')
 				if k == 'screen_timer' and v.isdecimal() and int(v) in SCREEN_TIMES:
 					st[k] = int(v)
+				elif k == 'visualizer' and v in VIZ_CHOICES:
+					st[k] = v
+				elif k == 'fullscreen' and v in FULL_CHOICES:
+					st[k] = v
 	except OSError:
 		pass
 	return st
@@ -457,6 +890,10 @@ class Player:
 		self.art_sample = None		# a picture in the tags
 		self.xid = None			# the movie page's X window, for a sink that wants one
 		self.spectrum_gen = 0		# bumped at a stop or pause: drops the bars still waiting
+		self.want_wave = False		# the scope is showing: pass the sound's samples on
+		self.segment = None		# of the sound at the spectrum element, for running times
+		self.wave_fmt = None		# (array type code, scale to -1..1, bytes, channels)
+		self.wave_next = 0		# running time of the next samples to pass on
 		bus = self.pb.get_bus()
 		bus.add_signal_watch()
 		bus.connect('message', self.on_message)
@@ -479,15 +916,7 @@ class Player:
 		else:
 			sink = Gst.ElementFactory.make('fakesink')
 		self.pb.set_property('video-sink', sink)
-		spec = None
-		if not video:			# the visualizer's input
-			spec = Gst.ElementFactory.make('spectrum')
-			if spec:
-				spec.set_property('bands', SPECTRUM_BANDS)
-				spec.set_property('interval', VIZ_INTERVAL * Gst.MSECOND)
-				spec.set_property('threshold', -80)
-				spec.set_property('post-messages', True)
-		self.pb.set_property('audio-filter', spec)
+		self.pb.set_property('audio-filter', None if video else self.visualizer_input())
 		self.pb.set_property('uri', Gst.filename_to_uri(path))
 		self.paused = False
 		self.active = True
@@ -502,26 +931,94 @@ class Player:
 		self.paused = False
 		self.spectrum_gen += 1
 
+	def visualizer_input(self):
+		"""The visualizers' audio filter: audioconvert ! (S16LE or F32LE, interleaved) !
+		spectrum, with a probe on the spectrum's input for the scope's samples."""
+		spec = Gst.ElementFactory.make('spectrum')
+		conv = Gst.ElementFactory.make('audioconvert')
+		caps = Gst.ElementFactory.make('capsfilter')
+		if not (spec and conv and caps):
+			return spec
+		spec.set_property('bands', SPECTRUM_BANDS)
+		spec.set_property('interval', VIZ_INTERVAL * Gst.MSECOND)
+		spec.set_property('threshold', -80)
+		spec.set_property('post-messages', True)
+		caps.set_property('caps', Gst.Caps.from_string(
+			'audio/x-raw, format=(string){ S16LE, F32LE }, layout=(string)interleaved'))
+		b = Gst.Bin.new('visualizer-input')
+		for e in (conv, caps, spec):
+			b.add(e)
+		conv.link(caps)
+		caps.link(spec)
+		b.add_pad(Gst.GhostPad.new('sink', conv.get_static_pad('sink')))
+		b.add_pad(Gst.GhostPad.new('src', spec.get_static_pad('src')))
+		self.segment = None
+		self.wave_fmt = None
+		self.wave_next = 0
+		spec.get_static_pad('sink').add_probe(
+			Gst.PadProbeType.BUFFER | Gst.PadProbeType.EVENT_DOWNSTREAM, self.on_audio_probe)
+		return b
+
+	def on_audio_probe(self, pad, info):
+		"""In the streaming thread: keeps the segment and format, and passes on SCOPE_FRAMES
+		samples (the first channel) every VIZ_INTERVAL ms while the scope shows."""
+		if info.type & Gst.PadProbeType.BUFFER:
+			if self.want_wave and self.wave_fmt and self.segment is not None:
+				self.take_wave(info.get_buffer())
+			return Gst.PadProbeReturn.OK
+		ev = info.get_event()
+		if ev is None:
+			pass
+		elif ev.type == Gst.EventType.SEGMENT:
+			self.segment = ev.parse_segment()
+			self.wave_next = 0
+		elif ev.type == Gst.EventType.CAPS:
+			st = ev.parse_caps().get_structure(0)
+			ok, ch = st.get_int('channels')
+			fmt = {'S16LE': ('h', 1 / 32768, 2), 'F32LE': ('f', 1.0, 4)}.get(st.get_string('format'))
+			self.wave_fmt = fmt + (ch,) if ok and ch > 0 and fmt else None
+		return Gst.PadProbeReturn.OK
+
+	def take_wave(self, buf):
+		if buf.pts == Gst.CLOCK_TIME_NONE:
+			return
+		rt = self.segment.to_running_time(Gst.Format.TIME, buf.pts)
+		if rt == Gst.CLOCK_TIME_NONE or rt < self.wave_next:
+			return
+		self.wave_next = rt + VIZ_INTERVAL * Gst.MSECOND
+		code, scale, size, ch = self.wave_fmt
+		n = min(SCOPE_FRAMES, buf.get_size() // (size * ch))
+		if n < 32:
+			return
+		data = buf.extract_dup(0, n * size * ch)
+		wave = [v * scale for v in memoryview(data).cast(code)[::ch * 2].tolist()]
+		GLib.idle_add(self.at_running_time, rt, self.app.on_wave, wave)
+
 	def show_spectrum(self, st, mags):
 		"""The spectrum element posts as it analyses, ahead of the sound by the audio sink's
 		buffer (a few hundred ms with pulsesink): show the bars when their sound plays."""
-		delay = 0
 		ok, rt = st.get_uint64('running-time')
 		ok2, dur = st.get_uint64('duration')
+		self.at_running_time(rt + dur // 2 if ok and ok2 else None, self.app.on_spectrum, mags)
+
+	def at_running_time(self, rt, fn, arg):
+		"""fn(arg) when the pipeline's clock reaches running time rt (at once if it has, or if
+		rt is None); dropped if playback stops or pauses meanwhile."""
+		delay = 0
 		clock = self.pb.get_clock()
-		if ok and ok2 and clock is not None:
-			now = clock.get_time() - self.pb.get_base_time()
-			delay = (rt + dur // 2 - now) // Gst.MSECOND
+		if rt is not None and clock is not None:
+			delay = (rt - (clock.get_time() - self.pb.get_base_time())) // Gst.MSECOND
 		if delay <= 5 or delay > 3000:
-			self.app.on_spectrum(mags)
-			return
+			fn(arg)
+			return False
 		gen = self.spectrum_gen
 
 		def later():
 			if gen == self.spectrum_gen and not self.paused:
-				self.app.on_spectrum(mags)
+				fn(arg)
 			return False
 		GLib.timeout_add(delay, later)
+		return False
 
 	def toggle(self):
 		if not self.active:
@@ -908,6 +1405,9 @@ class MediaCenter(Gtk.Application):
 		self.toast_label.set_halign(Gtk.Align.CENTER)
 		self.toast_label.set_valign(Gtk.Align.END)
 		self.toast_label.set_no_show_all(True)
+		self.fullviz = FullViz()	# over everything but the toasts, when shown
+		self.fullviz.set_no_show_all(True)
+		overlay.add_overlay(self.fullviz)
 		overlay.add_overlay(self.toast_label)
 		GLib.timeout_add_seconds(1, self.tick)
 
@@ -967,9 +1467,11 @@ class MediaCenter(Gtk.Application):
 		page.pack_start(top, True, True, 0)
 		self.viz = Visualizer()
 		self.viz.set_size_request(-1, 150)
+		self.viz.set_no_show_all(True)		# hidden when the visualizer is off
 		page.pack_start(self.viz, False, False, 0)
+		self.apply_visualizer()
 		hint = self.label('hint', 'OK pause    ◀ ▶ seek    CH +/− or ◀◀ ▶▶ track    '
-				  'Back browse    Info details', wrap=True)
+				  '▲ full screen    Back browse    Info details', wrap=True)
 		page.pack_start(hint, False, False, 0)
 		return page
 
@@ -1022,6 +1524,7 @@ class MediaCenter(Gtk.Application):
 
 	def set_page(self, name):
 		self.page = name
+		self.fullviz.hide()
 		self.stack.set_visible_child_name(name)
 		self.bar.set_visible(name != 'confirm')
 
@@ -1192,6 +1695,8 @@ class MediaCenter(Gtk.Application):
 			self.art_cache[folder] = pixbuf_from_file(f) if f else None
 		self.art.set(self.art_cache[folder])
 		self.viz.clear()
+		if self.page == 'visual':
+			self.announce_song()
 		self.refresh_playing()
 		self.mpris.changed()
 		if self.dark:			# the song changed: show it for a moment
@@ -1221,6 +1726,8 @@ class MediaCenter(Gtk.Application):
 		if not self.queue:
 			self.show_home()
 			return
+		if self.page == 'visual':
+			self.player.want_wave = False	# until on_spectrum says what the page needs
 		self.title_label.set_text('Now Playing')
 		self.where.set_text(self.where_text(os.path.dirname(self.queue[self.track])))
 		self.set_page('playing')
@@ -1339,6 +1846,8 @@ class MediaCenter(Gtk.Application):
 		else:
 			self.player.stop()
 			self.mpris.changed()
+			if self.page == 'visual':
+				self.show_playing()
 			self.refresh_playing()
 			self.np_state.set_text('End of the folder')
 
@@ -1355,8 +1864,57 @@ class MediaCenter(Gtk.Application):
 			self.refresh_playing()
 
 	def on_spectrum(self, mags):
-		if self.page == 'playing' and not self.dark and not self.player.paused:
+		if self.dark or self.player.paused:
+			return
+		if self.page == 'visual':
+			self.fullviz.feed(mags)
+			self.player.want_wave = True
+			return
+		showing = self.page == 'playing' and self.state['visualizer'] != 'off'
+		if showing:
 			self.viz.feed(mags)
+		self.player.want_wave = showing and self.viz.style == 'scope'
+
+	def on_wave(self, wave):
+		if self.dark:
+			return
+		if self.page == 'visual':
+			self.fullviz.set_wave(wave)
+		elif self.page == 'playing':
+			self.viz.set_wave(wave)
+
+	def show_visual(self):
+		"""The full-screen visuals, over the whole window (Back leaves)."""
+		self.page = 'visual'
+		self.win.set_focus(None)
+		self.fullviz.clear()
+		self.apply_fullscreen(announce=False)
+		self.announce_song()
+		self.fullviz.show()
+
+	def apply_fullscreen(self, announce=True):
+		f = self.state['fullscreen']
+		if f == 'cycle':
+			self.fullviz.set_pattern(self.fullviz.pattern, cycle=True)
+		else:
+			self.fullviz.set_pattern(f)
+		if not announce:
+			self.fullviz.name_until = time.monotonic() + 3
+
+	def announce_song(self):
+		p = self.player
+		self.fullviz.announce(p.tags.get('title') or self.now_name(), p.tags.get('artist', ''))
+
+	def apply_visualizer(self):
+		v = self.state['visualizer']
+		if v == 'off':
+			self.viz.hide()		# on_spectrum stops the scope's samples
+			return
+		if v == 'cycle':
+			self.viz.set_style(self.viz.style, cycle=True)
+		else:
+			self.viz.set_style(v)
+		self.viz.show()
 
 	def on_tags(self):
 		p = self.player
@@ -1367,6 +1925,8 @@ class MediaCenter(Gtk.Application):
 				self.art.set(pb)
 		if self.page == 'playing':
 			self.refresh_playing()
+		elif self.page == 'visual' and time.monotonic() < self.fullviz.song_until:
+			self.announce_song()		# the title from the tags, which come after the start
 
 	def tick(self):
 		now = time.monotonic()
@@ -1374,7 +1934,7 @@ class MediaCenter(Gtk.Application):
 		if self.peek_until:
 			if now >= self.peek_until:
 				self.go_dark()
-		elif (minutes and not self.dark and self.page != 'movie'
+		elif (minutes and not self.dark and self.page not in ('movie', 'visual')
 		      and not (self.player.active and self.player.video)
 		      and now - self.last_active >= minutes * 60):
 			if not self.go_dark():
@@ -1421,10 +1981,12 @@ class MediaCenter(Gtk.Application):
 		if key == 'info':
 			if self.page == 'playing':
 				self.np_detail.set_visible(not self.np_detail.get_visible())
+			elif self.page == 'visual':
+				self.announce_song()
 			elif self.page == 'movie' and self.player.active:
 				self.toast(self.describe(self.player.report()), seconds=8)
 			return True
-		if key in ('pause', 'playpause') or (key == 'play' and self.page in ('playing', 'movie')):
+		if key in ('pause', 'playpause') or (key == 'play' and self.page in ('playing', 'visual', 'movie')):
 			self.mpris_method('PlayPause' if key != 'pause' else 'Pause', ())
 			return True
 		if key == 'stop':
@@ -1482,8 +2044,28 @@ class MediaCenter(Gtk.Application):
 			self.step_track(1)
 		elif key == 'down':
 			self.focus_bar()
+		elif key == 'up' and self.player.active:
+			self.show_visual()
 		elif key == 'play' and not self.player.active:
 			self.start_track()
+		return True
+
+	def key_visual(self, key, in_bar):
+		if key == 'back':
+			self.show_playing()
+		elif key == 'ok':
+			self.mpris_method('PlayPause', ())
+		elif key in ('left', 'right'):
+			self.player.seek(-10 if key == 'left' else 10)
+		elif key in ('rew', 'prev', 'pgup'):
+			self.step_track(-1)
+		elif key in ('ff', 'next', 'pgdn'):
+			self.step_track(1)
+		elif key in ('up', 'down'):
+			self.fullviz.step(1 if key == 'down' else -1)
+			if self.state['fullscreen'] != 'cycle':	# a pattern of its own: keep it
+				self.state['fullscreen'] = self.fullviz.pattern
+				save_state(self.state)
 		return True
 
 	def key_movie(self, key, in_bar):
@@ -1551,6 +2133,10 @@ class MediaCenter(Gtk.Application):
 		self.mpris.changed()
 		if p.paused or not p.active:
 			self.viz.clear()
+		if self.page == 'visual':	# the picture stops with the sound: say why
+			self.fullviz.name = 'Paused' if p.paused else ''
+			self.fullviz.name_until = float('inf') if p.paused else 0
+			self.fullviz.queue_draw()
 		if self.page == 'playing':
 			self.refresh_playing()
 		elif self.page == 'movie':
@@ -1565,6 +2151,8 @@ class MediaCenter(Gtk.Application):
 			if action == 'screentimer':
 				m = self.state['screen_timer']
 				text = 'Screen timer: %s' % ('%d min' % m if m else 'off')
+			elif action == 'visualizer':
+				text = 'Visualizer: %s' % VIZ_NAMES[self.state['visualizer']]
 			if text:
 				lab.set_markup('<span foreground="%s">●</span>  %s' % (rgb, GLib.markup_escape_text(text)))
 				b.show()
@@ -1593,6 +2181,25 @@ class MediaCenter(Gtk.Application):
 		self.update_bar()
 		self.toast('The screen turns off after %d minutes without a key' % m if m else
 			   'Screen timer off')
+
+	def act_visualizer(self):
+		if self.page == 'visual':
+			f = self.state['fullscreen']
+			self.state['fullscreen'] = FULL_CHOICES[(FULL_CHOICES.index(f) + 1) % len(FULL_CHOICES)]
+			save_state(self.state)
+			if self.state['fullscreen'] == 'cycle':	# from the pattern showing
+				self.fullviz.set_pattern(self.fullviz.pattern, cycle=True)
+			else:
+				self.apply_fullscreen()
+			return
+		v = self.state['visualizer']
+		v = VIZ_CHOICES[(VIZ_CHOICES.index(v) + 1) % len(VIZ_CHOICES)]
+		self.state['visualizer'] = v
+		save_state(self.state)
+		self.apply_visualizer()
+		self.update_bar()
+		self.toast('Visualizer: %s' % {'cycle': 'a new one every %d seconds' % VIZ_CYCLE,
+					       'off': 'off'}.get(v, VIZ_NAMES[v]))
 
 	def act_exit(self):
 		self.ask_exit()
@@ -1626,7 +2233,7 @@ class MediaCenter(Gtk.Application):
 	def ask_exit(self):
 		if self.page == 'confirm':
 			return
-		self.before_confirm = self.page
+		self.before_confirm = 'playing' if self.page == 'visual' else self.page
 		if self.page == 'movie':
 			self.stop_movie()
 			self.before_confirm = 'browser'
