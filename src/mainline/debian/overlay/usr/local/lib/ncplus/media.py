@@ -24,12 +24,14 @@ Keys are matched by X key code (evdev code + 8), the remote's keymap being lg-mi
 The panel's volume plugin grabs the media keys (Play, ...) and sends them to MPRIS players,
 so the player is also on D-Bus as org.mpris.MediaPlayer2.ncplus_media.
 """
+import colorsys
 import os
 import re
 import subprocess
 import sys
 import time
 
+import cairo
 import gi
 gi.require_version('Gdk', '3.0')
 gi.require_version('Gtk', '3.0')
@@ -57,7 +59,8 @@ ART = 440			# album art, pixels square
 IMAGE_EXT = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'}
 ART_NAMES = ('cover', 'folder', 'front', 'albumart', 'album')	# preferred, in this order
 SPECTRUM_BANDS = 256		# the spectrum element's bands, grouped into VIZ_BARS
-VIZ_BARS = 40
+VIZ_BARS = 16
+VIZ_INTERVAL = 50		# ms between spectrum updates
 NO_PICTURE_AFTER = 8		# s of movie with no frame shown: say why and stop
 EXIT_REMOTE = 3		# a second copy handed over to the running one: the wrapper leaves things be
 
@@ -278,7 +281,16 @@ class Visualizer(Gtk.DrawingArea):
 		self.levels = [0.0] * VIZ_BARS
 		self.peaks = [0.0] * VIZ_BARS
 		lo, hi = 1, SPECTRUM_BANDS * 0.8	# ~ 86 Hz .. 17 kHz at 44.1 kHz
-		self.edges = [int(round(lo * (hi / lo) ** (i / VIZ_BARS))) for i in range(VIZ_BARS + 1)]
+		self.edges = []
+		for i in range(VIZ_BARS + 1):	# log-spaced, at least one band each
+			e = int(round(lo * (hi / lo) ** (i / VIZ_BARS)))
+			self.edges.append(max(e, self.edges[-1] + 1) if self.edges else e)
+		# a rainbow from red (bass) to violet (treble): (bottom, top) colour of each bar
+		self.colours = []
+		for i in range(VIZ_BARS):
+			hue = 0.83 * i / (VIZ_BARS - 1)
+			self.colours.append((colorsys.hsv_to_rgb(hue, 0.95, 0.9),
+					     colorsys.hsv_to_rgb((hue + 0.07) % 1, 0.55, 1.0)))
 		self.connect('draw', self.on_draw)
 
 	def feed(self, mags):
@@ -286,10 +298,10 @@ class Visualizer(Gtk.DrawingArea):
 			return
 		for i in range(VIZ_BARS):
 			a = self.edges[i]
-			b = max(a + 1, self.edges[i + 1])
+			b = self.edges[i + 1]
 			v = min(1.0, max(0.0, (max(mags[a:b]) + 72) / 62))
-			self.levels[i] = max(v, self.levels[i] * 0.8)
-			self.peaks[i] = max(self.levels[i], self.peaks[i] - 0.015)
+			self.levels[i] = max(v, self.levels[i] * 0.75)
+			self.peaks[i] = max(self.levels[i], self.peaks[i] - 0.02)
 		self.queue_draw()
 
 	def clear(self):
@@ -299,18 +311,24 @@ class Visualizer(Gtk.DrawingArea):
 
 	def on_draw(self, w, cr):
 		a = self.get_allocation()
-		gap = 10
+		gap = 18
 		bw = (a.width - gap * (VIZ_BARS - 1)) / VIZ_BARS
 		h = a.height
+		top = h - 10
 		for i, (v, pk) in enumerate(zip(self.levels, self.peaks)):
 			x = i * (bw + gap)
-			bh = max(6.0, v * (h - 10))
-			rounded(cr, x, h - bh, bw, bh, min(6, bw / 2))
-			cr.set_source_rgba(0.18 + 0.3 * v, 0.5 + 0.25 * v, 0.97, 0.55 + 0.45 * v)
+			lo, hi = self.colours[i]
+			bh = max(6.0, v * top)
+			rounded(cr, x, h - bh, bw, bh, min(8, bw / 2))
+			# the bar's colour, lighter towards the top of the area (so a loud bar ends brighter)
+			g = cairo.LinearGradient(0, h, 0, h - top)
+			g.add_color_stop_rgb(0, *lo)
+			g.add_color_stop_rgb(1, *hi)
+			cr.set_source(g)
 			cr.fill()
 			if pk > 0.02:
-				cr.rectangle(x, h - pk * (h - 10) - 8, bw, 4)
-				cr.set_source_rgba(0.85, 0.9, 1.0, 0.8)
+				cr.rectangle(x, h - pk * top - 8, bw, 5)
+				cr.set_source_rgb(*hi)
 				cr.fill()
 		return False
 
@@ -438,6 +456,7 @@ class Player:
 		self.tags = {}
 		self.art_sample = None		# a picture in the tags
 		self.xid = None			# the movie page's X window, for a sink that wants one
+		self.spectrum_gen = 0		# bumped at a stop or pause: drops the bars still waiting
 		bus = self.pb.get_bus()
 		bus.add_signal_watch()
 		bus.connect('message', self.on_message)
@@ -465,7 +484,7 @@ class Player:
 			spec = Gst.ElementFactory.make('spectrum')
 			if spec:
 				spec.set_property('bands', SPECTRUM_BANDS)
-				spec.set_property('interval', 66 * Gst.MSECOND)
+				spec.set_property('interval', VIZ_INTERVAL * Gst.MSECOND)
 				spec.set_property('threshold', -80)
 				spec.set_property('post-messages', True)
 		self.pb.set_property('audio-filter', spec)
@@ -481,11 +500,34 @@ class Player:
 		self.pb.set_state(Gst.State.NULL)
 		self.active = False
 		self.paused = False
+		self.spectrum_gen += 1
+
+	def show_spectrum(self, st, mags):
+		"""The spectrum element posts as it analyses, ahead of the sound by the audio sink's
+		buffer (a few hundred ms with pulsesink): show the bars when their sound plays."""
+		delay = 0
+		ok, rt = st.get_uint64('running-time')
+		ok2, dur = st.get_uint64('duration')
+		clock = self.pb.get_clock()
+		if ok and ok2 and clock is not None:
+			now = clock.get_time() - self.pb.get_base_time()
+			delay = (rt + dur // 2 - now) // Gst.MSECOND
+		if delay <= 5 or delay > 3000:
+			self.app.on_spectrum(mags)
+			return
+		gen = self.spectrum_gen
+
+		def later():
+			if gen == self.spectrum_gen and not self.paused:
+				self.app.on_spectrum(mags)
+			return False
+		GLib.timeout_add(delay, later)
 
 	def toggle(self):
 		if not self.active:
 			return
 		self.paused = not self.paused
+		self.spectrum_gen += 1
 		self.pb.set_state(Gst.State.PAUSED if self.paused else Gst.State.PLAYING)
 
 	def position(self):
@@ -558,9 +600,10 @@ class Player:
 				m = SPECTRUM_RE.search(st.to_string())
 				if m:
 					try:
-						self.app.on_spectrum([float(x) for x in m.group(1).split(',')])
+						mags = [float(x) for x in m.group(1).split(',')]
 					except ValueError:
-						pass
+						return
+					self.show_spectrum(st, mags)
 			return
 		if t == Gst.MessageType.EOS:
 			self.app.on_eos()
