@@ -89,6 +89,9 @@ PKGS=(
 	libc6:armel libgcc-s1:armel
 	# network shares (kernel modules cifs, nfs)
 	cifs-utils nfs-common
+	# containers: podman (crun, netavark + aardvark-dns, nftables), podman-compose; rootless for
+	# tv through uidmap (subuids below) and pasta (passt); catatonit for --init
+	podman podman-compose crun conmon netavark aardvark-dns nftables iptables passt uidmap catatonit
 )
 
 # the video plane's GStreamer sink (src/mainline/gst/build.sh)
@@ -145,6 +148,7 @@ mmdebstrap --mode=unshare --variant=minbase --architectures=armhf,armel \
 	--customize-hook='sh "$1/tmp/panel-volume.sh" "$1/etc/xdg/xfce4/panel/default.xml" && rm "$1/tmp/panel-volume.sh"' \
 	--customize-hook='chmod 440 "$1/etc/sudoers.d/tv"' \
 	--customize-hook='chroot "$1" useradd -m -u 1000 -U -G video,input,render,sudo -s /bin/bash tv && chroot "$1" passwd -dq tv' \
+	--customize-hook='grep -q "^tv:" "$1/etc/subuid" 2>/dev/null || chroot "$1" usermod --add-subuids 100000-165535 --add-subgids 100000-165535 tv' \
 	--customize-hook='rm -f "$1"/etc/ssh/ssh_host_*' \
 	--customize-hook='echo "en_US.UTF-8 UTF-8" > "$1/etc/locale.gen" && chroot "$1" locale-gen' \
 	--customize-hook='sed -i "s/^AcceptEnv LANG LC_\\* /AcceptEnv /" "$1/etc/ssh/sshd_config" && ! grep -q "^AcceptEnv.*LANG" "$1/etc/ssh/sshd_config"' \

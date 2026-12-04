@@ -70,6 +70,7 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | Media Center | a full-screen music and movie player for the remote, started at boot ([Media Center](#media-center)). Not tried on the TV yet |
 | Video | H.264 decoded by the TV's hardware and shown full screen on its video plane, with no copy in between: Parole plays files that way, with sound. Smooth up to 1080p at 60 fps (the plane runs at 60 Hz, so 24/25 fps has an uneven cadence). Other codecs on the CPU |
 | Network shares | SMB 2.1/3 and NFS (v3, v4) clients. Built in 1.0, not tried on the TV yet |
+| Containers | podman and podman-compose, as root or as `tv` (rootless: pasta networking, overlay storage). ARM 32-bit (linux/arm/v7) images only. Not tried on the TV yet |
 | Backlight | on/off |
 | LG remote | an ordinary input device (LG's own remotes only). Power shuts Debian down and puts the TV in standby. Three presses within 30 s force it off |
 | Reboot, watchdog | both restart LG's system, which then starts Linux again ([Autostart](#autostart)). The kernel log survives in RAM |
