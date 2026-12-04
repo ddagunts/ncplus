@@ -32,6 +32,7 @@ import re
 import subprocess
 import sys
 import time
+import warnings
 
 import cairo
 import gi
@@ -113,6 +114,7 @@ ACTIONS = {
 
 CSS = b"""
 window, .page { background-color: #0d1117; color: #e6edf3; }
+window.visual { background-color: transparent; }
 scrolledwindow, viewport { background-color: transparent; border: none; }
 * { font-family: "DejaVu Sans"; }
 .header { padding: 36px 72px 12px 72px; }
@@ -476,8 +478,10 @@ class Visualizer(Gtk.DrawingArea):
 class FullViz(Gtk.DrawingArea):
 	"""The full-screen visuals, in the manner of WinAmp's AVS and MilkDrop: each frame is drawn
 	at FULL_W x FULL_H, on top of the last frame zoomed, turned and faded a little (the trails
-	and tunnels come from that), and X scales it up to the screen. A frame per spectrum update
-	(VIZ_INTERVAL); the scope's samples come with set_wave."""
+	and tunnels come from that), and X scales it up to the screen. feed() takes the sound and
+	asks for a draw: the frame is made there, one per screen update however many came between
+	(the TV can't always keep up with VIZ_INTERVAL), and moves by the time gone since the last
+	one, so the motion keeps its pace. The scope's samples come with set_wave."""
 
 	def __init__(self):
 		super().__init__()
@@ -494,6 +498,9 @@ class FullViz(Gtk.DrawingArea):
 		self.beat = False
 		self.wave = None
 		self.t = 0.0			# s of frames drawn: the patterns' own clock
+		self.fresh = False		# sound came since the last frame: make a new one
+		self.drawn_at = 0.0		# when the last frame was made
+		self.f = 1.0			# this frame's time, in VIZ_INTERVALs: how far things move
 		self.stars = []
 		self.rings = []
 		self.name = ''			# the pattern's name, shown for a moment
@@ -538,13 +545,11 @@ class FullViz(Gtk.DrawingArea):
 		self.treble = sum(lv[20:32]) / 12
 		# a beat: the energy below ~260 Hz well above its average of the last second or so
 		energy = sum(10 ** (m / 10) for m in mags[0:3])
-		self.beat = (energy > 1.6 * self.bass_avg and energy > 1e-5 and
-			     now - self.beat_at > 0.25)
-		if self.beat:
+		if energy > 1.6 * self.bass_avg and energy > 1e-5 and now - self.beat_at > 0.25:
 			self.beat_at = now
+			self.beat = True	# until a frame shows it
 		self.bass_avg = self.bass_avg * 0.92 + energy * 0.08
-		self.t += VIZ_INTERVAL / 1000
-		self.frame()
+		self.fresh = True
 		self.queue_draw()
 
 	def clear(self):
@@ -554,25 +559,35 @@ class FullViz(Gtk.DrawingArea):
 			cr.paint()
 		self.levels = [0.0] * 32
 		self.wave = None
+		self.fresh = False
+		self.drawn_at = 0.0
 		self.queue_draw()
 
-	def frame(self):
+	def frame(self, f):
+		"""The next frame, f VIZ_INTERVALs after the last."""
 		W, H = FULL_W, FULL_H
-		cr = cairo.Context(self.back)
-		cr.set_source_rgb(0, 0, 0)
-		cr.paint()
+		self.f = f
 		zoom, turn, keep = getattr(self, 'move_' + self.pattern)()
-		cr.save()
-		cr.translate(W / 2, H / 2)
-		cr.rotate(turn)
-		cr.scale(zoom, zoom)
-		cr.translate(-W / 2, -H / 2)
-		cr.set_source_surface(self.front, 0, 0)
-		cr.get_source().set_filter(cairo.FILTER_BILINEAR)
-		cr.paint_with_alpha(keep)
-		cr.restore()
+		zoom, turn, keep = zoom ** f, turn * f, keep ** f
+		if zoom == 1 and turn == 0:	# the last frame stays where it is: fade it in place
+			cr = cairo.Context(self.front)
+		else:				# a copy (what it doesn't cover is black), then the fade
+			cr = cairo.Context(self.back)
+			cr.save()
+			cr.translate(W / 2, H / 2)
+			cr.rotate(turn)
+			cr.scale(zoom, zoom)
+			cr.translate(-W / 2, -H / 2)
+			cr.set_source_surface(self.front, 0, 0)
+			cr.get_source().set_filter(cairo.FILTER_BILINEAR)
+			cr.set_operator(cairo.OPERATOR_SOURCE)
+			cr.paint()
+			cr.restore()
+			self.front, self.back = self.back, self.front
+		cr.set_source_rgba(0, 0, 0, 1 - keep)
+		cr.paint()
 		getattr(self, 'draw_' + self.pattern)(cr, W, H)
-		self.front, self.back = self.back, self.front
+		self.beat = False
 
 	def hue(self, offset=0.0, s=0.85, v=1.0):
 		return colorsys.hsv_to_rgb((self.t * 0.05 + offset) % 1, s, v)
@@ -609,7 +624,7 @@ class FullViz(Gtk.DrawingArea):
 
 	def draw_stars(self, cr, W, H):
 		"""Flying through stars, faster with the bass."""
-		speed = 0.012 + 0.07 * self.bass + 0.05 * self.beat
+		speed = (0.012 + 0.07 * self.bass + 0.05 * self.beat) * self.f
 		while len(self.stars) < 160:
 			self.stars.append([random.uniform(-1, 1), random.uniform(-1, 1), random.uniform(0.2, 1.0)])
 		cx, cy, k = W / 2, H / 2, W * 0.3
@@ -694,7 +709,7 @@ class FullViz(Gtk.DrawingArea):
 			self.rings.append([r0, self.t])
 		cr.set_line_width(3)
 		for ring in self.rings:
-			ring[0] += 5
+			ring[0] += 5 * self.f
 			cr.arc(cx, cy, ring[0], 0, 2 * math.pi)
 			cr.set_source_rgb(*self.hue(ring[1] * 0.3, v=max(0.0, 1 - ring[0] / 280)))
 			cr.stroke()
@@ -730,6 +745,13 @@ class FullViz(Gtk.DrawingArea):
 			cr.stroke()
 
 	def on_draw(self, w, cr):
+		now = time.monotonic()
+		if self.fresh:
+			dt = min(0.15, now - self.drawn_at) if self.drawn_at else VIZ_INTERVAL / 1000
+			self.drawn_at = now
+			self.fresh = False
+			self.t += dt
+			self.frame(dt / (VIZ_INTERVAL / 1000))
 		a = self.get_allocation()
 		cr.save()
 		cr.scale(a.width / FULL_W, a.height / FULL_H)
@@ -738,7 +760,6 @@ class FullViz(Gtk.DrawingArea):
 		cr.set_operator(cairo.OPERATOR_SOURCE)	# a copy, not a blend: a third of the time
 		cr.paint()
 		cr.restore()
-		now = time.monotonic()
 		cr.select_font_face('DejaVu Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
 		if now < self.name_until:
 			self.text(cr, self.name, 60, 90, 40, min(1.0, self.name_until - now))
@@ -1353,6 +1374,7 @@ class MediaCenter(Gtk.Application):
 		outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
 		outer.get_style_context().add_class('page')
 		overlay.add(outer)
+		self.outer = outer
 
 		hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
 		hdr.get_style_context().add_class('header')
@@ -1525,6 +1547,7 @@ class MediaCenter(Gtk.Application):
 	def set_page(self, name):
 		self.page = name
 		self.fullviz.hide()
+		self.paint_direct(False)
 		self.stack.set_visible_child_name(name)
 		self.bar.set_visible(name != 'confirm')
 
@@ -1890,7 +1913,20 @@ class MediaCenter(Gtk.Application):
 		self.fullviz.clear()
 		self.apply_fullscreen(announce=False)
 		self.announce_song()
+		self.paint_direct(True)
 		self.fullviz.show()
+
+	def paint_direct(self, on):
+		"""While the full-screen visuals cover the window, each of their frames is all GTK
+		draws: not the page under them, no background first, and straight into the window
+		rather than into a copy of the screen put there after (each of those a pass over
+		1920x1080 that the TV's CPU makes, for every frame)."""
+		self.outer.set_child_visible(not on)
+		ctx = self.win.get_style_context()
+		(ctx.add_class if on else ctx.remove_class)('visual')
+		with warnings.catch_warnings():
+			warnings.simplefilter('ignore', DeprecationWarning)
+			self.win.set_double_buffered(not on)
 
 	def apply_fullscreen(self, announce=True):
 		f = self.state['fullscreen']
