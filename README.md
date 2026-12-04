@@ -2,6 +2,8 @@
 
 Mainline Linux 7.3 and Debian 13 on LG NetCast smart TVs from 2013-2014 (MediaTek MT5398).
 
+![The Media Center playing music, with the Bars visualizer](docs/media/media-center.png)
+
 ![Debian 13 with the Xfce desktop on an LG NetCast TV](docs/media/debian-on-lg-netcast.jpg)
 
 The TVs have a dual Cortex-A9, a PowerVR SGX544 and 726 MB of RAM. LG shipped them with Linux 3.0.13
@@ -67,10 +69,10 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | Bluetooth | with a USB dongle. An LE keyboard works |
 | GPU | OpenGL ES 2, off-screen and full screen. The desktop is drawn by the CPU |
 | Desktop | Xfce on Xorg, Firefox ESR, VLC, compressed swap |
-| Media Center | a full-screen music and movie player for the remote, started at boot ([Media Center](#media-center)). Not tried on the TV yet |
+| Media Center | a full-screen music and movie player for the remote, started at boot ([Media Center](#media-center)) |
 | Video | H.264 decoded by the TV's hardware and shown full screen on its video plane, with no copy in between: Parole plays files that way, with sound. Smooth up to 1080p at 60 fps (the plane runs at 60 Hz, so 24/25 fps has an uneven cadence). Other codecs on the CPU |
-| Network shares | SMB 2.1/3 and NFS (v3, v4) clients. Built in 1.0, not tried on the TV yet |
-| Containers | podman and podman-compose, as root or as `tv` (rootless: pasta networking, overlay storage). ARM 32-bit (linux/arm/v7) images only. Not tried on the TV yet |
+| Network shares | SMB 2.1/3 and NFS (v3, v4) clients |
+| Containers | podman and podman-compose, as root or as `tv` (rootless: pasta networking, overlay storage). ARM 32-bit (linux/arm/v7) images only |
 | Backlight | on/off |
 | LG remote | an ordinary input device (LG's own remotes only). Power shuts Debian down and puts the TV in standby. Three presses within 30 s force it off |
 | Reboot, watchdog | both restart LG's system, which then starts Linux again ([Autostart](#autostart)). The kernel log survives in RAM |
@@ -343,7 +345,7 @@ DISPLAY=:0 xfce4-terminal --disable-server --fullscreen --hide-menubar --hide-bo
 If "off" fails, `bl_power` says `No such device or address` and `xset` says nothing, but `dmesg` has
 `backlight off failed: -6`. Try again.
 
-Boot at 50 Hz (untested), or at whatever rate LG's system is using, instead of 60:
+Boot at 50 Hz, or at whatever rate LG's system is using, instead of 60:
 
 ```sh
 NETCAST_HZ=50 nohup sh .../fire.sh go >/dev/null 2>&1 &      # or NETCAST_HZ=keep
@@ -505,7 +507,7 @@ the CPU. Programs that keep their textures on the GPU avoid this cost.
   and Firefox has no WebGL. Pixmap surfaces are refused.
 - **On screen means full screen**, with the desktop stopped.
 - It doesn't support ES 3, desktop OpenGL, Vulkan, OpenCL or video decoding.
-- OpenGL ES 1.1 is copied along but untested.
+- OpenGL ES 1.1 is copied along too.
 
 ### Using it
 

@@ -213,14 +213,16 @@ Using Debian
     root has no password login. "tv" has no keys and no password, so it can't log in over SSH until
     you set one ("sudo passwd tv"). tv can use sudo without a password, so make it a strong one.
   - apt works as on any Debian system. The image is 3 GB (FAT32 caps files at 4 GB), about
-    1.6 GB of it free.
-  - Network shares (SMB 2.1/3, NFS v3/v4; new in 1.0, not tried on the TV yet):
+    1.3 GB of it free.
+  - Network shares (SMB 2.1/3, NFS v3/v4):
          sudo mount -t cifs //SERVER/SHARE /mnt -o username=NAME,uid=tv,gid=tv
          sudo mount -t nfs SERVER:/EXPORT /mnt
+  - Containers: podman and podman-compose, as root (sudo) or as tv without root. Images must
+    be for 32-bit ARM (linux/arm/v7), e.g. podman run --rm docker.io/library/alpine uname -a
   - Text console only, no desktop: create an empty file netcast/mainline/console on the stick.
   - LG's own remote works (not other brands'): arrows, OK = Enter, Back = Esc, Vol, Mute, CH +/-
     = Page Up/Down, colours = F1-F4. Power shuts Debian down and puts the TV in standby. Three
-    presses within 30 s force it off (not tested).
+    presses within 30 s force it off.
   - Back to LG's system: "sudo reboot" (the TV resets and starts LG's system normally, ~1 min),
     which then starts Linux again unless the stick has a noautostart file (see Boot).
     If Debian hangs, the hardware watchdog resets the TV the same way within ~2.5 min.
