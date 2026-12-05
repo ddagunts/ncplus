@@ -4,6 +4,19 @@
 # only when run, and changes nothing itself: netcast-update downloads and stages a release.
 # --wait (the menu entry): ask before closing, offer to install a newer release.
 REPO=ddagunts/ncplus
+
+# Proxies: the session's, or else /etc/environment's (a terminal started some other way may not
+# have them); in lower case too, the only case wget reads
+proxy() {
+	v=$(eval "printf '%s' \"\${$1:-\${$2:-}}\"")
+	[ -n "$v" ] || v=$(sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\($1\|$2\)=//p" \
+		/etc/environment 2>/dev/null | tail -n 1 | sed "s/^\"\(.*\)\"$/\1/; s/^'\(.*\)'$/\1/")
+	[ -n "$v" ] && export "$1=$v" "$2=$v"
+	return 0
+}
+proxy http_proxy HTTP_PROXY
+proxy https_proxy HTTPS_PROXY
+proxy no_proxy NO_PROXY
 PAGE=https://github.com/$REPO/releases/latest
 
 have=$(cat /mnt/stick/netcast/VERSION 2>/dev/null | tr -d '\r\n')

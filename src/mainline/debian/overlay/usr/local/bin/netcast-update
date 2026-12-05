@@ -14,6 +14,8 @@ netcast.old and netcast.new to netcast before it does anything else, then runs t
 
 The zip must carry a valid signature (ssh-keygen -Y sign, namespace ncplus-release) by the key
 in /usr/local/share/ncplus/allowed_signers, or nothing is unpacked. Runs itself through sudo.
+Proxies: http_proxy, https_proxy and no_proxy (either case) from the environment, or else from
+/etc/environment; they are kept across sudo.
 """
 import json
 import os
@@ -37,6 +39,7 @@ MARK = "UPDATE-READY"
 NEEDED = ["VERSION", "mainline/fire.sh", "mainline/nckexec.ko", "mainline/Image",
 	  "mainline/mt5398-lg-netcast.dtb", "mainline/debian.img", "tools/ncpreflight"]
 MARGIN = 64 << 20
+PROXY_VARS = ("http_proxy", "https_proxy", "ftp_proxy", "all_proxy", "no_proxy")
 
 KEEP_NOTE = """\
 Kept: your settings at the root of the stick (wifi.conf, authorized_keys, rc.local, hostname,
@@ -113,6 +116,38 @@ def complete(folder):
 		if not os.path.isfile(p) or os.path.getsize(p) == 0:
 			return f
 	return None
+
+
+def proxy_env():
+	"""Fill in the proxy variables: sudo drops them (env_reset) and doesn't read
+	/etc/environment (no pam_env in Debian's /etc/pam.d/sudo), so take them from there when
+	they aren't set. Both cases are set, for wget (lower case only) and Python (either).
+	Returns the names that are set."""
+	try:
+		with open("/etc/environment") as f:
+			lines = f.read().splitlines()
+	except OSError:
+		lines = []
+	for line in lines:
+		line = line.strip()
+		if line.startswith("export "):
+			line = line[7:].lstrip()
+		k, eq, v = line.partition("=")
+		k, v = k.strip(), v.strip()
+		if not eq or k.lower() not in PROXY_VARS:
+			continue
+		if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+			v = v[1:-1]
+		if v and k not in os.environ:
+			os.environ[k] = v
+	names = []
+	for low in PROXY_VARS:
+		v = os.environ.get(low) or os.environ.get(low.upper())
+		if v:
+			os.environ.setdefault(low, v)
+			os.environ.setdefault(low.upper(), v)
+			names += [low, low.upper()]
+	return names
 
 
 def http_json(url):
@@ -357,8 +392,10 @@ def main():
 	if mode == ["--status"]:
 		status()
 		return
+	keep = proxy_env()
 	if not os.access(STICK, os.W_OK) and os.geteuid() != 0:
-		os.execvp("sudo", ["sudo", "--", os.path.realpath(sys.argv[0])] + sys.argv[1:])
+		pre = ["--preserve-env=" + ",".join(keep)] if keep else []
+		os.execvp("sudo", ["sudo"] + pre + ["--", os.path.realpath(sys.argv[0])] + sys.argv[1:])
 	if mode == ["--rollback"]:
 		rollback(yes)
 	else:
