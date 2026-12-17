@@ -869,6 +869,30 @@ test, random sides, user right on both), but it was faint: see "Gain" below.
   channel counter: `+0x10` of channel 2 stands still for seconds while it plays (the first version used it: false alarms
   every few seconds during a movie). Channel 0's counter ran at a steady ~191.6k/s.
 
+## Films at 48 and 50 Hz (2026-12-17)
+
+mt5398-vplane picks the mode at stream start from the frame rate userspace gives with `VIDIOC_S_PARM` (v4l2sink sends the
+caps' framerate; netcastsink needed nothing): 23.976 and 24 fps run B2R at 24 Hz (2750 x 1125; 74.18 or 74.25 MHz) and the
+panel at 48 Hz, 25 and 50 fps run B2R at 50 Hz (2640 x 1125, 148.5 MHz) and the panel at 50 Hz. A second after the stream
+stops (not on a seek, which restarts at once) it goes back to 1080p60. `match_rate=0` turns it off.
+
+- From LG's own state (`tv_dump/vplane/play1080p{24,50,60}-stock`): the panel keeps its 2200-pixel line and 148.5 MHz clock
+  and only the vertical total changes (1406 lines = 48.01 Hz, 1350 = 50.00 Hz; the 2750-pixel line in the note above is
+  B2R's, not the panel's). Eight panel words (total, sync, line targets, and copies of the total in the output stage
+  0xf00279f4 and MJC 0xf0036014), about 30 path words, B2R_TIMING and the B2R clock. `src/mainline/vplanetest/mkrate.py`
+  makes `mt5398-vplane-path-rate.h` from the dumps. Left out: the four import triggers (LG's 24p read-backs have other bits
+  set; the 720p mode, a 30 fps B2R on the 60 Hz panel, runs with the 60 Hz values) and words that differ between reads.
+- The new vertical total reads back at once but does nothing until the timing is latched: PSC +0x304 bit 30 (LG's
+  `vPscSetData`, fired by `vDrvFireImportPortection` after `vDrvSetLCDTiming`). Without it the line counter kept wrapping at
+  1125 and the output stage's and MJC's copies of the total no longer matched it: the picture was jittery for the 20 s the
+  words were in (a test with B2R still at 60 Hz).
+- The panel is not locked to B2R: DDDS closed loop is off (0xf000e000 bits 31 and 29 clear) and PSC frame tracking too
+  (+0x344 bit 30). 2 x 23.976 against 48.01 Hz: the panel gains one refresh about every 17 s. 1080p24 (24.000) and 1080p50
+  are exact to within LG's own 1406 lines (one refresh in about 100 s at 24).
+- Measured with Slow Horses S06E01 (1080p 23.976): line counter to 1405, 67.4 kHz lines, 47.9 Hz; 355 of 357 frames on screen
+  for exactly 2 refreshes (60 Hz: 2,3,2,3), no drops in 45 s; back at 1125 lines and 60 Hz a second after it stopped. 1080p50
+  with a 25 fps test pattern: 1350 lines, 49.9 Hz, then 60 Hz again (videotestsrc too slow on the TV to judge the cadence).
+
 ## Mainline Bluetooth keyboards (2026-11-24, pairs on the TV, link keeps dropping)
 
 First boot (2026-11-24, read over SSH): an Actions dongle (10d7:b012, full speed, no firmware needed)

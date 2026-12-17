@@ -12,9 +12,18 @@
  *
  * Nothing here comes from LG code. LG's stock software leaves the path set up for whatever
  * input it last showed (usually the muted analog tuner). The driver sets it up at stream start
- * for one of two B2R modes, and again whenever the mode changes:
+ * for one of these B2R modes, and again whenever the mode changes:
  *   720p    1280x720 at 30 Hz (LG's timing for a 30 fps 720p clip), scaled up by the path;
- *   1080p   1920x1080 at 60 Hz (LG's timing for a 60 fps 1080p clip), shown 1:1.
+ *   1080p   1920x1080 at 60 Hz (LG's timing for a 60 fps 1080p clip), shown 1:1;
+ *   1080p24, 1080p23.976, 1080p50: 1920x1080 for films (match_rate, from the frame rate
+ *           userspace gives with VIDIOC_S_PARM): B2R at 24, 24/1.001 or 50 Hz, the panel
+ *           at 48 or 50 Hz (LG's timings for 24 and 50 fps clips), so each frame stays up
+ *           for the same time (at 60 Hz a 24 fps film shows its frames for 2, 3, 2, 3
+ *           refreshes). 25 fps uses 1080p50, each frame twice. The panel's pixel clock
+ *           stays at 148.5 MHz (2200 x 1406 at 48.01 Hz, 2200 x 1350 at 50 Hz) and isn't
+ *           locked to B2R (LG's frame tracking, DDDS, is off): at 23.976 fps the panel gains
+ *           a refresh on B2R about every 17 s. A second after a film stops, if nothing
+ *           streams again, the path goes back to 1080p60.
  * Per mode: the B2R clock and channel registers as LG's player leaves them (their meanings from
  * the order in which LG's _VDP_Hal* functions write them), the path words from
  * mt5398-vplane-path*.h (read back from the hardware while LG's player showed that size), then
@@ -39,8 +48,7 @@
  * While streaming, OSD plane 3 (the desktop, opaque) is switched off through mt5398_osd, so
  * the video fills the panel; hide_osd=0 keeps it on.
  *
- * Not done: B2R rates per clip (LG uses 50/48 Hz panel timings for 25/50/24 fps), 720p at
- * 60 Hz, a window inside the desktop, interlaced sources, audio/video sync beyond "show the
+ * Not done: 720p at 60 Hz, 720p films at 48/50 Hz, a window inside the desktop, interlaced sources, audio/video sync beyond "show the
  * latest frame at the next vsync".
  */
 #include <linux/debugfs.h>
@@ -70,6 +78,7 @@
 
 #include "mt5398-vplane-path.h"
 #include "mt5398-vplane-path-1080p.h"
+#include "mt5398-vplane-path-rate.h"
 
 #define DRV_NAME "mt5398-vplane"
 
@@ -101,9 +110,10 @@
 /*
  * CKGEN words LG's player sets with B2R (+0x228 bit 0 = B2R clock on, last). +0x22c is the B2R
  * pixel clock, 216 MHz * M / N with N << 16 | M: 125/364 = 74.18 MHz (720p30, i.e. 29.97 Hz),
- * 11/16 = 148.5 MHz (1080p60). +0x378 follows the frame rate (about 250.3 per Hz: 0x1d55 at
- * 30, 0x3aaa at 60). Captured 2026-11-26 (720p) and 2026-11-30 (1080p, LG's player at 24, 25,
- * 30, 50 and 60 fps).
+ * 11/16 = 148.5 MHz (1080p60, 1080p50), 11/32 = 74.25 MHz (1080p24). +0x378 follows the
+ * frame rate (about 250.3 per Hz: 0x1777 at 24, 0x1d55 at 30, 0x30e3 at 50, 0x3aaa at 60;
+ * LG gives the nominal rate for 29.97 too). Captured 2026-11-26 (720p) and 2026-11-30 (1080p,
+ * LG's player at 24, 25, 30, 50 and 60 fps). 1080p23.976 is 1080p24 on 720p30's 74.18 MHz.
  */
 static const u32 ckgen_720p30[][2] = {
 	{ 0x22c, 0x016c007d },
@@ -113,6 +123,21 @@ static const u32 ckgen_720p30[][2] = {
 static const u32 ckgen_1080p60[][2] = {
 	{ 0x22c, 0x0010000b },
 	{ 0x378, 0x80003aaa },
+	{ 0x394, 0x00000002 },
+};
+static const u32 ckgen_1080p24[][2] = {
+	{ 0x22c, 0x0020000b },
+	{ 0x378, 0x80001777 },
+	{ 0x394, 0x00000002 },
+};
+static const u32 ckgen_1080p23976[][2] = {
+	{ 0x22c, 0x016c007d },
+	{ 0x378, 0x80001777 },
+	{ 0x394, 0x00000002 },
+};
+static const u32 ckgen_1080p50[][2] = {
+	{ 0x22c, 0x0010000b },
+	{ 0x378, 0x800030e3 },
 	{ 0x394, 0x00000002 },
 };
 #define CKGEN_B2R_ON	0x228
@@ -142,7 +167,10 @@ static const u32 b2r_1080p60[][2] = {
 	{ 0x044, 0x001f001f }, { 0x048, 0 }, { 0x04c, 0 },
 	{ 0x058, 0x0000ff00 }, { 0x05c, 0 },
 };
-#define B2R_SHARED_VAL	0x00010089	/* the same for both modes */
+#define B2R_SHARED_VAL	0x00010089	/* the same for all modes */
+/* B2R_TIMING of the 1080p film modes; LG changes nothing else in B2R for them */
+#define B2R_TIMING_1080P24	0x04640abd	/* 2750 x 1125 */
+#define B2R_TIMING_1080P50	0x04640a4f	/* 2640 x 1125 */
 
 struct vp_mode {
 	const char *name;
@@ -153,14 +181,25 @@ struct vp_mode {
 	unsigned int n_b2r;
 	const u32 (*path)[2];
 	unsigned int n_path;
+	const u32 (*rate)[2];		/* after the path table: the panel's rate */
+	unsigned int n_rate;
+	u32 b2r_timing;			/* B2R_TIMING if not the b2r table's */
+	u32 mhz;			/* B2R's frame rate in mHz */
 };
 
 #define VP_TABLE(t) t, ARRAY_SIZE(t)
+/* the first two are the sizes (VIDIOC_ENUM_FRAMESIZES), the rest 1080p at other rates */
 static const struct vp_mode vp_modes[] = {
 	{ "720p30", 1280, 720, VP_TABLE(ckgen_720p30), VP_TABLE(b2r_720p30),
-	  VP_TABLE(vplane_path_720p) },
+	  VP_TABLE(vplane_path_720p), VP_TABLE(vplane_rate_60), 0, 29970 },
 	{ "1080p60", 1920, 1080, VP_TABLE(ckgen_1080p60), VP_TABLE(b2r_1080p60),
-	  VP_TABLE(vplane_path_1080p) },
+	  VP_TABLE(vplane_path_1080p), VP_TABLE(vplane_rate_60), 0, 60000 },
+	{ "1080p24", 1920, 1080, VP_TABLE(ckgen_1080p24), VP_TABLE(b2r_1080p60),
+	  VP_TABLE(vplane_path_1080p), VP_TABLE(vplane_rate_1080p24), B2R_TIMING_1080P24, 24000 },
+	{ "1080p23.976", 1920, 1080, VP_TABLE(ckgen_1080p23976), VP_TABLE(b2r_1080p60),
+	  VP_TABLE(vplane_path_1080p), VP_TABLE(vplane_rate_1080p24), B2R_TIMING_1080P24, 23976 },
+	{ "1080p50", 1920, 1080, VP_TABLE(ckgen_1080p50), VP_TABLE(b2r_1080p60),
+	  VP_TABLE(vplane_path_1080p), VP_TABLE(vplane_rate_1080p50), B2R_TIMING_1080P50, 50000 },
 };
 /*
  * LG's live-input words, put back first. When LG shows a live input at the jump (fire.sh presses
@@ -189,6 +228,10 @@ static const u32 vplane_path_undo_live[][2] = {
 
 #define MODE_720P	(&vp_modes[0])
 #define MODE_1080P	(&vp_modes[1])
+#define MODE_1080P24	(&vp_modes[2])
+#define MODE_1080P23976	(&vp_modes[3])
+#define MODE_1080P50	(&vp_modes[4])
+#define N_SIZES		2
 
 static u32 mode_luma(const struct vp_mode *m)
 {
@@ -200,6 +243,12 @@ static u32 mode_luma(const struct vp_mode *m)
 #define REGEN_IMPORT	0xf00231b0	/* bit 25 */
 #define DI_SETRES	0xf0024010	/* bit 27 */
 #define SCALER_IMPORT	0xf0025228	/* bit 1: 1 = import off, back to 0 */
+/*
+ * The panel timing's latch (bit 30, cleared by the hardware): without it a new vertical total
+ * reads back but the line counter keeps wrapping at the old one (2026-12-17). LG fires it after
+ * every timing change (vDrvSetLCDTiming, then vDrvFireImportPortection: vPscSetData(1)).
+ */
+#define PSC_SET_DATA	0xf005e304
 
 static bool hide_osd = true;
 module_param(hide_osd, bool, 0644);
@@ -227,10 +276,32 @@ module_param(allow_1080p, bool, 0644);
 MODULE_PARM_DESC(allow_1080p, "use the 1080p60 mode for sources larger than 1280x720; off: "
 		 "scale them down to the 720p mode [default on]");
 
-/* the mode for a source of this format and size */
-static const struct vp_mode *pick_mode(u32 w, u32 h)
+static bool match_rate = true;
+module_param(match_rate, bool, 0644);
+MODULE_PARM_DESC(match_rate, "1080p films at 23.976, 24, 25 or 50 fps (VIDIOC_S_PARM): run B2R "
+		 "and the panel at 48 or 50 Hz instead of 60 [default on]");
+
+/* the mode for a source of this size and, if known (else 0), frame rate in mHz */
+static const struct vp_mode *pick_mode(u32 w, u32 h, u32 mhz)
 {
-	return allow_1080p && (w > 1280 || h > 720) ? MODE_1080P : MODE_720P;
+	if (!allow_1080p || (w <= 1280 && h <= 720))
+		return MODE_720P;
+	if (!match_rate)
+		return MODE_1080P;
+	if (mhz >= 23900 && mhz < 23988)
+		return MODE_1080P23976;
+	if (mhz >= 23988 && mhz <= 24100)
+		return MODE_1080P24;
+	if ((mhz >= 24900 && mhz <= 25100) || (mhz >= 49800 && mhz <= 50200))
+		return MODE_1080P50;
+	return MODE_1080P;
+}
+
+/* the frame rate in mHz of a time per frame, 0 if none */
+static u32 fract_mhz(const struct v4l2_fract *t)
+{
+	return t->numerator && t->denominator ?
+	       (u32)div_u64((u64)t->denominator * 1000, t->numerator) : 0;
 }
 
 static bool tile_unbound;
@@ -270,7 +341,9 @@ struct vplane {
 	struct mutex lock;		/* vdev and queue */
 	struct vb2_queue queue;
 	struct v4l2_pix_format_mplane fmt;
-	const struct vp_mode *mode;	/* for fmt */
+	const struct vp_mode *mode;	/* for fmt (and tpf, from stream start) */
+	struct v4l2_fract tpf;		/* VIDIOC_S_PARM's time per frame, 0/0 if not given */
+	struct delayed_work back_to_60;	/* after a film at another rate */
 
 	void __iomem *b2r;
 	struct { phys_addr_t phys; resource_size_t size; void __iomem *va; } win[W_NUM];
@@ -344,10 +417,12 @@ static void b2r_show(struct vplane *vp, dma_addr_t luma)
 	writel(c, vp->b2r + B2R_RV_C);
 }
 
-/* B2R clock and mode, the path table, the import triggers for vp->mode; B2R shows @luma. Sleeps. */
-static void vplane_hw_setup(struct vplane *vp, dma_addr_t luma)
+/*
+ * B2R clock and mode, the path and rate tables, the import triggers for @m (of vp->mode's
+ * size); B2R shows @luma. Sleeps.
+ */
+static void vplane_hw_setup(struct vplane *vp, const struct vp_mode *m, dma_addr_t luma)
 {
-	const struct vp_mode *m = vp->mode;
 	void __iomem *ck = vp->win[W_CKGEN].va;
 	unsigned int i, undone = 0;
 
@@ -371,6 +446,8 @@ static void vplane_hw_setup(struct vplane *vp, dma_addr_t luma)
 	b2r_show(vp, luma);
 	for (i = 0; i < m->n_b2r; i++)
 		writel(m->b2r[i][1], vp->b2r + m->b2r[i][0]);
+	if (m->b2r_timing)
+		writel(m->b2r_timing, vp->b2r + B2R_TIMING);
 	writel(B2R_SHARED_VAL, vp->b2r + B2R_SHARED);
 	writel(0x11, vp->b2r + B2R_ENABLE);
 	writel(0x15, vp->b2r + B2R_ENABLE);
@@ -384,6 +461,8 @@ static void vplane_hw_setup(struct vplane *vp, dma_addr_t luma)
 	msleep(100);
 	for (i = 0; i < m->n_path; i++)
 		writel(m->path[i][1], path_reg(vp, m->path[i][0]));
+	for (i = 0; i < m->n_rate; i++)
+		writel(m->rate[i][1], path_reg(vp, m->rate[i][0]));
 	msleep(50);
 
 	path_set_bits(vp, PDS_IMPORT, BIT(4), 0);
@@ -391,6 +470,7 @@ static void vplane_hw_setup(struct vplane *vp, dma_addr_t luma)
 	path_set_bits(vp, DI_SETRES, BIT(27), 0);
 	path_set_bits(vp, SCALER_IMPORT, BIT(1), 0);
 	path_set_bits(vp, SCALER_IMPORT, 0, BIT(1));
+	path_set_bits(vp, PSC_SET_DATA, BIT(30), 0);
 
 	vp->hw_mode = m;
 	dev_info(vp->dev, "video path set up for %s (%u path words)\n", m->name, m->n_path);
@@ -679,7 +759,7 @@ static void find_vdec_frame(struct vplane *vp, struct vplane_buf *buf)
 	if (direct && fi.stride == m->w &&
 	    ((fi.width == m->w && vp->fmt.width == m->w &&
 	      ALIGN(fi.height, 32) == ALIGN(m->h, 32) && vp->fmt.height == m->h) ||
-	     (fi.top && m == MODE_1080P))) {
+	     (fi.top && m->h == 1080))) {
 		buf->frame = f;
 		buf->tiled = fi.luma;
 		mt5398_vdec_frame_scanout(f);
@@ -726,13 +806,17 @@ static int vp_start_streaming(struct vb2_queue *q, unsigned int count)
 	unsigned long flags;
 	int i;
 
+	/* not the sync cancel: back_to_60 waits for vp->lock, held here; it finds us streaming */
+	cancel_delayed_work(&vp->back_to_60);
+	/* the same size as for fmt: only the rate can change */
+	vp->mode = pick_mode(vp->fmt.width, vp->fmt.height, fract_mhz(&vp->tpf));
 	for (i = 0; i < NSCAN; i++)
 		fill_black(vp, vp->scan[i].va);
 	place_picture(vp);
 	/* fixed while streaming: the work item must not run on two workqueues at once */
 	vp->tile_wq = tile_unbound ? vp->wq : system_highpri_wq;
 	if (vp->hw_mode != vp->mode)
-		vplane_hw_setup(vp, vp->scan[0].dma);
+		vplane_hw_setup(vp, vp->mode, vp->scan[0].dma);
 
 	spin_lock_irqsave(&vp->slock, flags);
 	vp->pending.scan = vp->prev.scan = -1;
@@ -775,6 +859,22 @@ static void vp_stop_streaming(struct vb2_queue *q)
 		buf_done(buf, VB2_BUF_STATE_ERROR);
 	}
 	spin_unlock_irqrestore(&vp->slock, flags);
+
+	/* the desktop back at 60 Hz, unless this is a seek (stream off, then on again) */
+	if (vp->hw_mode && vp->hw_mode->mhz != 60000 && vp->hw_mode->h == 1080)
+		schedule_delayed_work(&vp->back_to_60, HZ);
+}
+
+static void back_to_60(struct work_struct *work)
+{
+	struct vplane *vp = container_of(to_delayed_work(work), struct vplane, back_to_60);
+
+	mutex_lock(&vp->lock);
+	/* B2R shows scan[0], black, of vp->mode's size, which is 1080p's */
+	if (!vb2_is_streaming(&vp->queue) && vp->hw_mode && vp->hw_mode->h == 1080 &&
+	    vp->hw_mode != MODE_1080P && vp->mode->h == 1080)
+		vplane_hw_setup(vp, MODE_1080P, vp->scan[0].dma);
+	mutex_unlock(&vp->lock);
 }
 
 static const struct vb2_ops vp_qops = {
@@ -798,7 +898,7 @@ static void fill_fmt(struct v4l2_pix_format_mplane *f, u32 fourcc, u32 w, u32 h)
 		f->colorspace = V4L2_COLORSPACE_REC709;
 	memset(f->plane_fmt[0].reserved, 0, sizeof(f->plane_fmt[0].reserved));
 	if (fourcc == V4L2_PIX_FMT_MT5398_TILED) {
-		const struct vp_mode *m = pick_mode(w, h);
+		const struct vp_mode *m = pick_mode(w, h, 0);
 
 		f->width = m->w;
 		f->height = m->h;
@@ -858,7 +958,8 @@ static int vp_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 		return -EBUSY;
 	vp_try_fmt(file, priv, f);
 	vp->fmt = f->fmt.pix_mp;
-	vp->mode = pick_mode(vp->fmt.width, vp->fmt.height);
+	vp->mode = pick_mode(vp->fmt.width, vp->fmt.height, 0);
+	vp->tpf = (struct v4l2_fract){ 0, 0 };	/* a new stream: its rate comes with S_PARM */
 	/* NV12 is read by the CPU (cached vmalloc, DMABUFs vmapped), MT64 by B2R */
 	vp->queue.mem_ops = native_fmt(vp) ? &vb2_dma_contig_memops : &vb2_vmalloc_memops;
 	return 0;
@@ -867,7 +968,7 @@ static int vp_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 static int vp_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
 	if (fs->pixel_format == V4L2_PIX_FMT_MT5398_TILED) {
-		if (fs->index >= (allow_1080p ? ARRAY_SIZE(vp_modes) : 1))
+		if (fs->index >= (allow_1080p ? N_SIZES : 1))
 			return -EINVAL;
 		fs->type = V4L2_FRMSIZE_TYPE_DISCRETE;
 		fs->discrete.width = vp_modes[fs->index].w;
@@ -886,6 +987,32 @@ static int vp_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsize
 	fs->stepwise.max_height = NV12_MAX_H;
 	fs->stepwise.step_height = 2;
 	return 0;
+}
+
+/* the frame rate, for the mode at stream start; reported as given (60 Hz if not given) */
+static int vp_g_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
+{
+	struct vplane *vp = video_drvdata(file);
+
+	if (!V4L2_TYPE_IS_OUTPUT(a->type))
+		return -EINVAL;
+	a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
+	a->parm.output.outputmode = 0;
+	a->parm.output.writebuffers = 0;
+	a->parm.output.timeperframe = fract_mhz(&vp->tpf) ? vp->tpf : (struct v4l2_fract){ 1, 60 };
+	return 0;
+}
+
+static int vp_s_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
+{
+	struct vplane *vp = video_drvdata(file);
+
+	if (!V4L2_TYPE_IS_OUTPUT(a->type))
+		return -EINVAL;
+	vp->tpf = a->parm.output.timeperframe;
+	if (!fract_mhz(&vp->tpf))
+		vp->tpf = (struct v4l2_fract){ 0, 0 };
+	return vp_g_parm(file, priv, a);
 }
 
 static int vp_enum_output(struct file *file, void *priv, struct v4l2_output *out)
@@ -915,6 +1042,8 @@ static const struct v4l2_ioctl_ops vp_ioctl_ops = {
 	.vidioc_try_fmt_vid_out_mplane = vp_try_fmt,
 	.vidioc_s_fmt_vid_out_mplane = vp_s_fmt,
 	.vidioc_enum_framesizes = vp_enum_framesizes,
+	.vidioc_g_parm = vp_g_parm,
+	.vidioc_s_parm = vp_s_parm,
 	.vidioc_enum_output = vp_enum_output,
 	.vidioc_g_output = vp_g_output,
 	.vidioc_s_output = vp_s_output,
@@ -1040,6 +1169,7 @@ static int vplane_probe(struct platform_device *pdev)
 	spin_lock_init(&vp->slock);
 	INIT_LIST_HEAD(&vp->queued);
 	INIT_WORK(&vp->tile_work, tile_work);
+	INIT_DELAYED_WORK(&vp->back_to_60, back_to_60);
 	vp->wq = alloc_workqueue(DRV_NAME, WQ_UNBOUND | WQ_HIGHPRI, 1);
 	vp->tile_wq = system_highpri_wq;
 	if (!vp->wq)
@@ -1063,13 +1193,19 @@ static int vplane_probe(struct platform_device *pdev)
 		if (!vp->win[i].va)
 			return -ENOMEM;
 	}
-	for (m = vp_modes; m < vp_modes + ARRAY_SIZE(vp_modes); m++)
+	for (m = vp_modes; m < vp_modes + ARRAY_SIZE(vp_modes); m++) {
 		for (i = 0; i < m->n_path; i++)
 			if (!path_reg(vp, m->path[i][0]))
 				return dev_err_probe(dev, -EINVAL, "%s path word %08x outside the DT's regs\n",
 						     m->name, m->path[i][0]);
+		for (i = 0; i < m->n_rate; i++)
+			if (!path_reg(vp, m->rate[i][0]))
+				return dev_err_probe(dev, -EINVAL, "%s rate word %08x outside the DT's regs\n",
+						     m->name, m->rate[i][0]);
+	}
 	if (!path_reg(vp, PDS_IMPORT) || !path_reg(vp, REGEN_IMPORT) || !path_reg(vp, DI_SETRES) ||
-	    !path_reg(vp, SCALER_IMPORT) || vp->win[W_CKGEN].size < 0x398)
+	    !path_reg(vp, SCALER_IMPORT) || !path_reg(vp, PSC_SET_DATA) ||
+	    vp->win[W_CKGEN].size < 0x398)
 		return dev_err_probe(dev, -EINVAL, "trigger or clock words outside the DT's regs\n");
 
 	ret = of_reserved_mem_device_init(dev);
@@ -1158,6 +1294,7 @@ static void vplane_remove(struct platform_device *pdev)
 
 	debugfs_remove_recursive(vp->dbg);
 	video_unregister_device(&vp->vdev);
+	cancel_delayed_work_sync(&vp->back_to_60);
 	v4l2_device_unregister(&vp->v4l2);
 	v4l2_ctrl_handler_free(&vp->hdl);
 	/* B2R would keep reading the scanout buffers, which go with the device */

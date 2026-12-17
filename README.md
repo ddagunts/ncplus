@@ -70,7 +70,7 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | GPU | OpenGL ES 2, off-screen and full screen. The desktop is drawn by the CPU |
 | Desktop | Xfce on Xorg, Firefox ESR, VLC, compressed swap |
 | Media Center | a full-screen music and movie player for the remote, started at boot ([Media Center](#media-center)) |
-| Video | H.264 decoded by the TV's hardware and shown full screen on its video plane, with no copy in between: Parole plays files that way, with sound. Smooth up to 1080p at 60 fps (the plane runs at 60 Hz, so 24/25 fps has an uneven cadence). Other codecs on the CPU |
+| Video | H.264 decoded by the TV's hardware and shown full screen on its video plane, with no copy in between: Parole plays files that way, with sound. Smooth up to 1080p at 60 fps; 1080p films at 23.976/24 fps switch the panel to 48 Hz and 25/50 fps to 50 Hz, so every frame stays up equally long. Other codecs on the CPU |
 | Network shares | SMB 2.1/3 and NFS (v3, v4) clients |
 | Containers | podman and podman-compose, as root or as `tv` (rootless: pasta networking, overlay storage). ARM 32-bit (linux/arm/v7) images only |
 | Backlight | on/off |
