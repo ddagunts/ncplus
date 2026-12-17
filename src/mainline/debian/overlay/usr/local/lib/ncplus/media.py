@@ -47,6 +47,11 @@ try:
 	from gi.repository import GdkX11  # noqa: E402,F401	(Gdk.Window.get_xid)
 except (ValueError, ImportError):
 	GdkX11 = None
+try:
+	gi.require_version('GstTag', '1.0')
+	from gi.repository import GstTag  # noqa: E402	(language names of audio tracks)
+except (ValueError, ImportError):
+	GstTag = None
 
 CONF = os.environ.get('NCPLUS_MEDIA_CONF', '/run/ncplus-media.conf')
 RCLOCAL = '/mnt/stick/rc.local'
@@ -836,7 +841,7 @@ def default_folders(share='/mnt/share', drives='/mnt'):
 
 
 def load_state():
-	st = {'screen_timer': 0, 'visualizer': 'bars', 'fullscreen': 'cycle'}
+	st = {'screen_timer': 0, 'visualizer': 'bars', 'fullscreen': 'cycle', 'audio_lang': ''}
 	try:
 		with open(STATE, encoding='utf-8') as f:
 			for ln in f.read().splitlines():
@@ -847,9 +852,29 @@ def load_state():
 					st[k] = v
 				elif k == 'fullscreen' and v in FULL_CHOICES:
 					st[k] = v
+				elif k == 'audio_lang' and v.isalpha() and len(v) <= 8:
+					st[k] = v
 	except OSError:
 		pass
 	return st
+
+
+def lang_key(code):
+	"""An audio track's language tag, as ISO 639-1 where there is one ('eng' and 'en' both
+	'en'), so that films tagged either way match."""
+	code = (code or '').strip().lower()
+	if code in ('und', 'mis', 'zxx', 'unknown'):	# undetermined, uncoded, no language
+		return ''
+	if code and GstTag is not None:
+		code = GstTag.tag_get_language_code_iso_639_1(code) or code
+	return code
+
+
+def lang_name(code):
+	"""'English' for 'en'; the code itself if GStreamer doesn't know it."""
+	if code and GstTag is not None:
+		return GstTag.tag_get_language_name(code) or code
+	return code
 
 
 def save_state(st):
@@ -915,6 +940,9 @@ class Player:
 		self.segment = None		# of the sound at the spectrum element, for running times
 		self.wave_fmt = None		# (array type code, scale to -1..1, bytes, channels)
 		self.wave_next = 0		# running time of the next samples to pass on
+		self.audio_chosen = False	# this file's audio track was picked (by language or a key)
+		# streaming thread: the file's audio tracks are known, or one more was found
+		self.pb.connect('audio-changed', lambda pb: GLib.idle_add(self.app.on_audio_changed))
 		bus = self.pb.get_bus()
 		bus.add_signal_watch()
 		bus.connect('message', self.on_message)
@@ -926,6 +954,7 @@ class Player:
 		self.video = video
 		self.tags = {}
 		self.art_sample = None
+		self.audio_chosen = False
 		flags = os.environ.get('NCPLUS_MEDIA_FLAGS')
 		# video + audio only: no subtitle overlay, deinterlacer or colour balance, which would
 		# put a CPU conversion between the hardware decoder and the video plane
@@ -1064,6 +1093,29 @@ class Player:
 		if dur is not None:
 			t = min(t, max(0, dur - 2 * Gst.SECOND))
 		self.pb.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, t)
+
+	def audio_tracks(self):
+		"""[(language, label)] of the file's audio tracks, in playbin's order: language as
+		lang_key(), label like 'English, AC-3, Commentary'."""
+		tracks = []
+		for i in range(self.pb.get_property('n-audio')):
+			tl = self.pb.emit('get-audio-tags', i)
+
+			def tag(name, tl=tl):
+				ok, v = tl.get_string(name) if tl is not None else (False, None)
+				return v.strip() if ok and v else ''
+			lang = lang_key(tag('language-code'))
+			parts = [lang_name(lang) or tag('language-name') or 'Unknown language']
+			codec = re.sub(r'\s*\(.*\)$', '', tag('audio-codec'))	# 'AC-3 (ATSC A/52)': 'AC-3'
+			parts += [v for v in (codec, tag('title')) if v and v not in parts]
+			tracks.append((lang, ', '.join(parts)))
+		return tracks
+
+	def audio_track(self):
+		return self.pb.get_property('current-audio')
+
+	def set_audio_track(self, i):
+		self.pb.set_property('current-audio', i)
 
 	def on_sync_message(self, bus, msg):
 		"""A sink that draws in a window (netcastsink without the video plane: ximagesink)
@@ -1802,9 +1854,47 @@ class MediaCenter(Gtk.Application):
 
 	def describe(self, r):
 		codec = self.player.tags.get('video-codec')
-		return 'video %s, %s, decoded by %s, shown by %s: %s frames shown, %s dropped' % (
+		tracks, cur = self.player.audio_tracks(), self.player.audio_track()
+		audio = ('; audio %d of %d: %s' % (cur + 1, len(tracks), tracks[cur][1])
+			 if 0 <= cur < len(tracks) else '')
+		return 'video %s, %s, decoded by %s, shown by %s: %s frames shown, %s dropped%s' % (
 			codec or '?', r['caps'] or 'no picture format yet', ', '.join(r['decoders']) or 'nothing',
-			r['sink'] or '?', r['rendered'], r['dropped'])
+			r['sink'] or '?', r['rendered'], r['dropped'], audio)
+
+	def step_audio(self, step):
+		"""CH+/CH- in a movie: the next or previous audio track. Its language is kept for the
+		next films (on_audio_changed). The desktop, and so the toast, is off while the video
+		plane shows the movie: the sound itself says which track it is."""
+		p = self.player
+		tracks = p.audio_tracks()
+		if len(tracks) < 2:
+			self.toast('This movie has only one audio track' if tracks else 'No audio track')
+			return
+		i = (max(p.audio_track(), 0) + step) % len(tracks)
+		p.set_audio_track(i)
+		p.audio_chosen = True
+		lang, label = tracks[i]
+		if lang:
+			self.state['audio_lang'] = lang
+			save_state(self.state)
+		self.toast('Audio %d of %d: %s' % (i + 1, len(tracks), label))
+
+	def on_audio_changed(self):
+		"""A movie's audio tracks are known (or one more was found): play the one in the
+		language last chosen with CH+/CH-, if the file has it and no key chose one already."""
+		p, want = self.player, self.state.get('audio_lang')
+		if not (p.active and p.video and want) or p.audio_chosen:
+			return False
+		tracks, cur = p.audio_tracks(), p.audio_track()
+		if 0 <= cur < len(tracks) and tracks[cur][0] == want:
+			return False
+		for i, (lang, label) in enumerate(tracks):
+			if lang == want:
+				p.set_audio_track(i)
+				p.audio_chosen = True
+				log('audio track %d of %d: %s (the language last chosen)' % (i + 1, len(tracks), label))
+				break
+		return False
 
 	def check_movie(self):
 		"""A few seconds in: did any frame reach the screen? If not, say why and stop, rather
@@ -2115,6 +2205,8 @@ class MediaCenter(Gtk.Application):
 			self.mpris_method('PlayPause', ())
 		elif key in steps:
 			self.player.seek(steps[key])
+		elif key in ('pgup', 'pgdn'):
+			self.step_audio(1 if key == 'pgup' else -1)
 		return True
 
 	def key_confirm(self, key, in_bar):

@@ -283,7 +283,7 @@ and all of `/mnt`. Each folder lists its folders and files as they are, with not
   in order, file name order. Now Playing shows the album art (the picture in the file's tags, or `cover.jpg`,
   `folder.jpg` or another picture in the folder) and a visualizer.
 - Movies: on the video plane, with no controls on screen. OK pauses, left/right seek 10 s, up/down 1 minute,
-  Back stops. If no frame reaches the screen in the first seconds (a codec the TV can't decode in hardware
+  CH+/CH- change the audio track (the language chosen is kept for the next films), Back stops. If no frame reaches the screen in the first seconds (a codec the TV can't decode in hardware
   and the CPU can't keep up with), it stops and says why. What played each movie (decoder, picture format,
   frames shown) is logged in `~/.cache/ncplus/media.log`.
 - Red turns the screen off; any key turns it back on. Green is the screen timer: each press picks the next of
