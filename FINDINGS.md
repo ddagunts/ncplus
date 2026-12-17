@@ -869,6 +869,26 @@ test, random sides, user right on both), but it was faint: see "Gain" below.
   channel counter: `+0x10` of channel 2 stands still for seconds while it plays (the first version used it: false alarms
   every few seconds during a movie). Channel 0's counter ran at a steady ~191.6k/s.
 
+## Films from a share: stalls from Wi-Fi memory and firmware (2026-12-16)
+
+The user's report: H.264 1080p films from the SMB share (over the built-in BCM43236 Wi-Fi) "stutter more and more, then
+freeze" after several minutes. Measured with playbin + netcastsink as `media.py` sets it up, 15 minutes of a 1080p 23.976 fps
+WEB-DL (`untiles-skipped`/`direct` for nearly every frame: the plane scans out the decoder's tiles, no GPU or CPU copy):
+- **A 35 s freeze** at 1.5 min: `brcmf_psm_watchdog_notify: PSM's watchdog has fired!` (the Wi-Fi firmware's MAC hung), then
+  `CTRL-EVENT-DISCONNECTED`, a reconnect to another AP of the mesh and DHCP again; the decoder sat idle in I/O wait meanwhile,
+  then playbin caught up at 2x ("A lot of buffers are being dropped"). The previous boot had one too (835 s), after a
+  `page allocation failure` (539 s).
+- **Wi-Fi receive buffers fail** under plain SMB load, no video needed (5 min of `dd`): `page allocation failure: order:0,
+  GFP_ATOMIC` in `brcmf_usb_rx_refill` from the MUSB interrupt. `vm.min_free_kbytes` was 3084; the Normal zone had 9.2 MB free,
+  6 MB of it CMA (the 176 MB of osd/vdec/default pools hold page cache), which atomic allocations can't use. With
+  `vm.min_free_kbytes = 16384` (`/etc/sysctl.d/60-netcast-memory.conf`): no failure, 9.0 MB/s instead of 7.5, and a second
+  15-minute film run had no freeze, no disconnect and no kernel message. One run: whether the PSM watchdog is gone is not known.
+- Left: about one dropped frame a minute and QoS jitter spikes of 0.1-0.8 s (cause not known); and the cadence: B2R on the
+  60 Hz panel shows 23.976 fps as 2,3,2,3 refreshes (read from B2R +0x000 every 1 ms: 109 x 2, 108 x 3, a few 4-9). Fixed
+  by 48/50 Hz film modes in mt5398-vplane (next section).
+- `CONFIG_CFG80211_DEFAULT_PS` is off: Wi-Fi power save is not the trigger. brcmfmac `roamoff=0` (firmware roaming on).
+- With the Media Center playing music during a film, PipeWire counted 114 sink xruns and the film's clock ran at 0.97x.
+
 ## Films at 48 and 50 Hz (2026-12-17)
 
 mt5398-vplane picks the mode at stream start from the frame rate userspace gives with `VIDIOC_S_PARM` (v4l2sink sends the
