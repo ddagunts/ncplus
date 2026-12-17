@@ -913,6 +913,20 @@ stops (not on a seek, which restarts at once) it goes back to 1080p60. `match_ra
   for exactly 2 refreshes (60 Hz: 2,3,2,3), no drops in 45 s; back at 1125 lines and 60 Hz a second after it stopped. 1080p50
   with a 25 fps test pattern: 1350 lines, 49.9 Hz, then 60 Hz again (videotestsrc too slow on the TV to judge the cadence).
 
+## Decoder memory: 128 MB vdec-pool (2026-12-17)
+
+- "Not enough memory to allocate source buffers" (gstv4l2codech264dec.c decide_allocation) was the 96 MB `vdec-pool` CMA
+  running out: `vdec-pool alloc failed req-size 765 pages, ret -16` with 1390 pages left. v4l2slh264dec asks for
+  max DPB + 4 + downstream min (8 with v4l2sink) source buffers. Max DPB comes from the level (MaxDpbMbs) or the VUI
+  max_dec_frame_buffering, at least num_ref_frames, at most 16. Each is a 1920x1088 tiled frame (3.13 MB) also for
+  letterboxed films, as mt5398-vdec decodes them into the middle of a full frame for the video plane.
+- SPS survey of the share: 1080p films need 16-17 buffers (about 75 MB with the video plane's four 3 MB scanout buffers),
+  720p ones with 9-12 refs 21-24 smaller ones. Talladega Nights (1920x800, level 5.1, 11 refs, DPB 16) needs 28, the most
+  any H.264 up to 1080p can ask for: about 112 MB in all. The pool is now 128 MB (0x06000000-0x0dffffff, CMA puts it
+  below the OSD header page at 0x0e278000). It stays inside bank 0 and MID region 0, which covers all of bank 0.
+- Talladega Nights now plays: 24 fps, no drops. The first start after a boot took 28 s to the first frame (CmaFree was down to
+  1.2 MB then: probably page cache in the CMA area being moved out, not verified); a second start took about 3 s.
+
 ## Mainline Bluetooth keyboards (2026-11-24, pairs on the TV, link keeps dropping)
 
 First boot (2026-11-24, read over SSH): an Actions dongle (10d7:b012, full speed, no firmware needed)

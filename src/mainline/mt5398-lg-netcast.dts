@@ -107,13 +107,15 @@
 
 		/*
 		 * Video decoder buffers (CMA, reusable): bitstream, pictures, motion vectors. The
-		 * decoder is only known to reach bank 0. 96 MB = about 12 1080p pictures with
-		 * their NV12 copies.
+		 * decoder is only known to reach bank 0. GStreamer asks for up to 28 pictures
+		 * (DPB 16 + 4 + 8 queued downstream), 3 MB each at 1920x1088 tiled; with the
+		 * video plane's four 3 MB scanout buffers that is about 112 MB, so 128 MB fits
+		 * any H.264 up to 1080p (96 MB fell short for level 5.1 files with 11 refs).
 		 */
 		vdec_pool: vdec-pool {
 			compatible = "shared-dma-pool";
 			reusable;
-			size = <0x06000000>;
+			size = <0x08000000>;
 			alloc-ranges = <0x02000000 0x0e000000>;
 			alignment = <0x00400000>;
 		};
