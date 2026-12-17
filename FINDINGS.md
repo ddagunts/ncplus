@@ -865,7 +865,9 @@ test, random sides, user right on both), but it was faint: see "Gain" below.
   again. So the DSP runs with one message waiting and stops when it has a second one to post. The channel counters count bytes
   (~192 kB/s, 24 bits: they wrap every ~87 s, not the "one day"). What makes the DSP send 0xf3/0xf7 after about a day is not known.
   Fix: the driver answers messages (DT region `d2r` = `0xf0005068`+0x38) on each playback tick and every 100 ms when idle, logs the
-  first of each type, and logs "audio DSP stopped" if its counter stands still for 2 s.
+  first of each type, and logs "audio DSP stopped" if channel 2's RP stands still for 2 s with data queued. Not the
+  channel counter: `+0x10` of channel 2 stands still for seconds while it plays (the first version used it: false alarms
+  every few seconds during a movie). Channel 0's counter ran at a steady ~191.6k/s.
 
 ## Mainline Bluetooth keyboards (2026-11-24, pairs on the TV, link keeps dropping)
 

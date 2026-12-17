@@ -45,7 +45,8 @@
  * then 0xf7 (both only logged by LG) and the sound stopped for good: RP stood still, the ring
  * looked full, and every write timed out with EIO. So the driver answers them the same way,
  * on every playback tick and every DSP_POLL_MS when idle, and says in the kernel log when the
- * DSP stops anyway (DSP_STALL_MS without its channel counter moving).
+ * DSP stops anyway: our channel's RP still for DSP_STALL_MS with data queued (RP != WP). The
+ * channel's counter (+0x10) is no sign of life: it stands still for seconds while ours plays.
  */
 #include <linux/bitmap.h>
 #include <linux/delay.h>
@@ -111,8 +112,8 @@ struct mixsnd {
 	DECLARE_BITMAP(d2r_seen, 256);	/* message types logged so far */
 	unsigned long d2r_count;
 	struct delayed_work poll;
-	u32 last_counter;
-	unsigned int still_ms;		/* how long our channel counter has not moved */
+	u32 last_rp;			/* RP word at the last poll */
+	unsigned int still_ms;		/* how long RP has stood still with data queued */
 	bool stalled;
 };
 
@@ -147,20 +148,22 @@ static void dsp_ack(struct mixsnd *ms)
 static void dsp_poll(struct work_struct *w)
 {
 	struct mixsnd *ms = container_of(w, struct mixsnd, poll.work);
-	u32 c;
+	u32 rp, wp;
 
 	dsp_ack(ms);
-	c = readl(ms->ch + CH_COUNTER);
-	if (c != ms->last_counter) {
-		ms->last_counter = c;
+	/* raw words: no stream lock needed, and an idle channel (RP == WP) is never "stopped" */
+	rp = readl(ms->ch + CH_RP);
+	wp = readl(ms->ch + CH_WP);
+	if (rp != ms->last_rp || rp == wp) {
+		ms->last_rp = rp;
 		ms->still_ms = 0;
 		if (ms->stalled)
 			dev_info(ms->dev, "audio DSP running again\n");
 		ms->stalled = false;
 	} else if (!ms->stalled && (ms->still_ms += DSP_POLL_MS) >= DSP_STALL_MS) {
 		ms->stalled = true;
-		dev_err(ms->dev, "audio DSP stopped: channel counter still for %u ms, int %08x msg %08x\n",
-			ms->still_ms, ms->d2r ? readl(ms->d2r + D2R_INT) : 0,
+		dev_err(ms->dev, "audio DSP stopped: RP %08x still for %u ms, WP %08x, int %08x msg %08x\n",
+			rp, ms->still_ms, wp, ms->d2r ? readl(ms->d2r + D2R_INT) : 0,
 			ms->d2r ? readl(ms->d2r + D2R_DATA) : 0);
 	}
 	schedule_delayed_work(&ms->poll, msecs_to_jiffies(DSP_POLL_MS));
@@ -553,7 +556,7 @@ static int mixsnd_probe(struct platform_device *pdev)
 
 	hrtimer_setup(&ms->timer, mixsnd_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
 
-	ms->last_counter = readl(ms->ch + CH_COUNTER);
+	ms->last_rp = readl(ms->ch + CH_RP);
 	INIT_DELAYED_WORK(&ms->poll, dsp_poll);
 	ret = devm_add_action_or_reset(dev, dsp_poll_stop, ms);
 	if (ret)
