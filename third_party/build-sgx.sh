@@ -43,7 +43,8 @@ TC="$TOP/third_party/mainline/toolchain/$BOOTLIN/bin/arm-linux-"
 grep -qx 'CONFIG_MODULES=y' "$KB/.config" || { echo "$KB: kernel needs CONFIG_MODULES=y" >&2; exit 1; }
 
 if [ ! -d "$W/.git" ]; then
-	git clone -q --branch "$TAG" "$URL" "$W"
+	# shallow: git.ti.com answers a full clone with HTTP 501 (2026-12-17); only the tag is used
+	git clone -q --depth 1 --branch "$TAG" "$URL" "$W"
 	git -C "$W" checkout -q -b netcast
 	shopt -s nullglob
 	p=("$SG"/patches/*.patch)
