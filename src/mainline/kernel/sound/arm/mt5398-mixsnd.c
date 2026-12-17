@@ -35,13 +35,27 @@
  *
  * The ALSA buffer is normal RAM (mmap works, any period size); a soft hrtimer copies
  * whole 256-byte units into the DSP ring and moves the write pointer.
+ *
+ * DSP messages ("d2r", optional in the DT): the DSP posts messages to the ARM in a mailbox
+ * (AUDIO 0xf000509c: type in [7:0], data in [31:16]) and flags each with bit 8 of AUDIO
+ * 0xf0005068. It does not post the next one until the ARM has cleared that bit, and while it
+ * waits the whole DSP stands still: mixer, counters, decoders. LG's driver answers every one
+ * (vADSPIRQHandler writes bit 8 back, u4DspIRQSvc handles the type, DSP_ClearInt writes 0 to
+ * the mailbox); under Linux nobody did, and about a day into a boot the DSP sent 0xf3 and
+ * then 0xf7 (both only logged by LG) and the sound stopped for good: RP stood still, the ring
+ * looked full, and every write timed out with EIO. So the driver answers them the same way,
+ * on every playback tick and every DSP_POLL_MS when idle, and says in the kernel log when the
+ * DSP stops anyway (DSP_STALL_MS without its channel counter moving).
  */
+#include <linux/bitmap.h>
 #include <linux/delay.h>
 #include <linux/hrtimer.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <sound/control.h>
 #include <sound/core.h>
 #include <sound/initval.h>
@@ -60,6 +74,14 @@
 #define UNIT		256			/* WP granularity in bytes (64 frames) */
 #define FRAME		4			/* S16_LE stereo */
 #define TICK_NS		(5 * NSEC_PER_MSEC)
+
+/* DSP -> ARM messages, offsets in the "d2r" region (AUDIO 0xf0005068) */
+#define D2R_INT		0x00			/* bit 8: a message is waiting (write 1 to clear) */
+#define D2R_PENDING	BIT(8)
+#define D2R_DATA	0x34			/* AUDIO 0x9c: the message */
+#define D2R_SIZE	0x38
+#define DSP_POLL_MS	100
+#define DSP_STALL_MS	2000
 
 #define VOL_MAX		60			/* 0 dB; 0 = mute, v = v - 60 dB */
 #define VOL_START	42			/* -18 dB */
@@ -83,7 +105,73 @@ struct mixsnd {
 
 	unsigned int vol;		/* 0..VOL_MAX; under card->controls_rwsem */
 	bool on;
+
+	void __iomem *d2r;		/* NULL: the DT gives no "d2r" region */
+	spinlock_t d2r_lock;
+	DECLARE_BITMAP(d2r_seen, 256);	/* message types logged so far */
+	unsigned long d2r_count;
+	struct delayed_work poll;
+	u32 last_counter;
+	unsigned int still_ms;		/* how long our channel counter has not moved */
+	bool stalled;
 };
+
+/* answer a waiting DSP message as LG's vADSPIRQHandler + DSP_ClearInt do; any context */
+static void dsp_ack(struct mixsnd *ms)
+{
+	unsigned long flags;
+	u32 r, msg;
+
+	if (!ms->d2r)
+		return;
+	spin_lock_irqsave(&ms->d2r_lock, flags);
+	r = readl(ms->d2r + D2R_INT);
+	if (!(r & D2R_PENDING)) {
+		spin_unlock_irqrestore(&ms->d2r_lock, flags);
+		return;
+	}
+	writel(r, ms->d2r + D2R_INT);
+	msg = readl(ms->d2r + D2R_DATA);
+	writel(0, ms->d2r + D2R_DATA);
+	ms->d2r_count++;
+	spin_unlock_irqrestore(&ms->d2r_lock, flags);
+
+	if (!test_and_set_bit(msg & 0xff, ms->d2r_seen))
+		dev_info(ms->dev, "DSP message type 0x%02x (0x%08x) answered, %lu so far\n",
+			 msg & 0xff, msg, ms->d2r_count);
+	else
+		dev_dbg(ms->dev, "DSP message 0x%08x answered\n", msg);
+}
+
+/* idle-time DSP service, and the check that the DSP still runs */
+static void dsp_poll(struct work_struct *w)
+{
+	struct mixsnd *ms = container_of(w, struct mixsnd, poll.work);
+	u32 c;
+
+	dsp_ack(ms);
+	c = readl(ms->ch + CH_COUNTER);
+	if (c != ms->last_counter) {
+		ms->last_counter = c;
+		ms->still_ms = 0;
+		if (ms->stalled)
+			dev_info(ms->dev, "audio DSP running again\n");
+		ms->stalled = false;
+	} else if (!ms->stalled && (ms->still_ms += DSP_POLL_MS) >= DSP_STALL_MS) {
+		ms->stalled = true;
+		dev_err(ms->dev, "audio DSP stopped: channel counter still for %u ms, int %08x msg %08x\n",
+			ms->still_ms, ms->d2r ? readl(ms->d2r + D2R_INT) : 0,
+			ms->d2r ? readl(ms->d2r + D2R_DATA) : 0);
+	}
+	schedule_delayed_work(&ms->poll, msecs_to_jiffies(DSP_POLL_MS));
+}
+
+static void dsp_poll_stop(void *data)
+{
+	struct mixsnd *ms = data;
+
+	cancel_delayed_work_sync(&ms->poll);
+}
 
 static u32 dsp_to_off(struct mixsnd *ms, u32 word)
 {
@@ -180,6 +268,7 @@ static enum hrtimer_restart mixsnd_tick(struct hrtimer *t)
 	unsigned long flags;
 	bool again;
 
+	dsp_ack(ms);	/* a DSP waiting on us plays nothing */
 	snd_pcm_stream_lock_irqsave(ss, flags);
 	if (ms->running)
 		feed(ms);
@@ -434,6 +523,18 @@ static int mixsnd_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	ms->ch = ms->ctrl + chan * CH_STRIDE;
 
+	spin_lock_init(&ms->d2r_lock);
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "d2r");
+	if (res && resource_size(res) >= D2R_SIZE) {
+		ms->d2r = devm_ioremap(dev, res->start, D2R_SIZE);
+		if (!ms->d2r)
+			return -ENOMEM;
+	} else {
+		dev_warn(dev, "no d2r region: DSP messages go unanswered, the DSP stops at the first one it can't post\n");
+	}
+	/* a DSP left waiting by an earlier boot would fail the counter check */
+	dsp_ack(ms);
+
 	ret = mixsnd_check_dsp(ms, chan);
 	if (ret)
 		return ret;
@@ -451,6 +552,13 @@ static int mixsnd_probe(struct platform_device *pdev)
 	}
 
 	hrtimer_setup(&ms->timer, mixsnd_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL_SOFT);
+
+	ms->last_counter = readl(ms->ch + CH_COUNTER);
+	INIT_DELAYED_WORK(&ms->poll, dsp_poll);
+	ret = devm_add_action_or_reset(dev, dsp_poll_stop, ms);
+	if (ret)
+		return ret;
+	schedule_delayed_work(&ms->poll, msecs_to_jiffies(DSP_POLL_MS));
 
 	ret = snd_devm_card_new(dev, SNDRV_DEFAULT_IDX1, "MT5398", THIS_MODULE, 0, &ms->card);
 	if (ret)

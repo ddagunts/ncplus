@@ -152,11 +152,13 @@
 	 * the driver only checks them and refuses if the DSP isn't in the stock state.
 	 * dacsel: the DAC source select register; DAC0 (the speakers) gets source 5, what LG's
 	 * player selects while it plays (stock idle leaves 1: silent speakers).
+	 * d2r: the DSP's message flag (AUDIO 0x68 bit 8) up to its mailbox (AUDIO 0x9c); the driver
+	 * answers each message as LG's driver does, or the DSP stops at the next one.
 	 */
 	sound {
 		compatible = "netcast,mt5398-mixsnd";
-		reg = <0x3ec0fa00 0x240>, <0x3ef6ff00 0x2000>, <0xf0005204 0x4>;
-		reg-names = "ctrl", "ring", "dacsel";
+		reg = <0x3ec0fa00 0x240>, <0x3ef6ff00 0x2000>, <0xf0005204 0x4>, <0xf0005068 0x38>;
+		reg-names = "ctrl", "ring", "dacsel", "d2r";
 		netcast,channel = <2>;
 		netcast,dsp-window = <0x3e000000>;
 		netcast,dac0-source = <5>;

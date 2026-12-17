@@ -854,6 +854,18 @@ test, random sides, user right on both), but it was faint: see "Gain" below.
   `mtal_fops.unlocked_ioctl` (recon only, not in the repo). `_MTADAC_SetDacChannel(dac, chl)` -> `_MT5398_DacChlSel`
   writes `0xf0005204`, 3 bits per DAC (DAC0 = speakers [2:0], DAC1 [5:3], DAC2 [8:6]); channel 6 = value 5. The
   mainline driver sets DAC0 to 5 at probe (DT `dacsel`, `netcast,dac0-source`), what LG's player does.
+- **Sound stops after about a day (found 2026-12-16):** the audio DSP stops dead: all nine MixSnd counters still,
+  channel 2's RP one unit past WP (the driver saw a full ring and every write timed out with EIO, PipeWire's sink never
+  completed a cycle). DSP memory read twice 2 s apart: only decoder 2's AFIFO (`0x3eeb5f00`, a hardware input DMA) moved.
+  Cause: a **DSP -> ARM message nobody answered**. AUDIO `+0x68` = `0x101` (bit 8 = message waiting), mailbox `+0x9c` =
+  `0xffff00f3`. LG's `vADSPIRQHandler` (BIM IRQ 16) writes `+0x68` back with bit 8 (write 1 to clear), `u4DspIRQSvc` switches on
+  the type in `[7:0]` (0xf3/0xf6/0xf7: only logged at a sync debug level, "AoutEnablePTS"), `DSP_ClearInt` writes 0 to
+  `+0x9c`. Done by hand on the TV at 3 d uptime (`/dev/mem`, approved by the user): the counters moved at once, RP drained to WP, the DSP
+  posted `0xffff00f7` straight away and ran on with it waiting; once that was answered too, `aplay` and PipeWire played normally
+  again. So the DSP runs with one message waiting and stops when it has a second one to post. The channel counters count bytes
+  (~192 kB/s, 24 bits: they wrap every ~87 s, not the "one day"). What makes the DSP send 0xf3/0xf7 after about a day is not known.
+  Fix: the driver answers messages (DT region `d2r` = `0xf0005068`+0x38) on each playback tick and every 100 ms when idle, logs the
+  first of each type, and logs "audio DSP stopped" if its counter stands still for 2 s.
 
 ## Mainline Bluetooth keyboards (2026-11-24, pairs on the TV, link keeps dropping)
 
