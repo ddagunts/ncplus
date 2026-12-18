@@ -1,0 +1,65 @@
+--- a/drivers/usb/musb/musb_host.c
++++ b/drivers/usb/musb/musb_host.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/uaccess.h>
+ #include <linux/kernel.h>
+ #include <linux/delay.h>
+ #include <linux/sched.h>
+@@ -663,6 +664,45 @@
+ }
+ 
+ /*
++ * TEST KERNEL ONLY, not for upstream: A/B test of the sg offset bug.
++ * Only writes whose data starts with SGOFF_MAGIC are looked at.
++ *   0: off   1: send what the unpatched driver sends ("before")
++ *   2: send the right data, log only ("after")
++ * If the old address can't be read (the original oops), the right data is sent instead.
++ */
++#define SGOFF_MAGIC "MUSB-SG-OFFSET-TEST"
++static unsigned int sgoff_test;
++module_param(sgoff_test, uint, 0644);
++static u8 sgoff_old[4096];
++static DEFINE_SPINLOCK(sgoff_lock);
++
++static u8 *musb_sgoff_test(struct urb *urb, u8 *buf, u32 len)
++{
++	u8 *old = buf + urb->sg->offset + urb->actual_length;
++	unsigned int mode = READ_ONCE(sgoff_test);
++	unsigned long flags;
++	bool same;
++	long err;
++
++	if (len < sizeof(SGOFF_MAGIC) || len > sizeof(sgoff_old) ||
++	    memcmp(buf, SGOFF_MAGIC, sizeof(SGOFF_MAGIC) - 1))
++		return buf;
++
++	spin_lock_irqsave(&sgoff_lock, flags);
++	err = copy_from_kernel_nofault(sgoff_old, old, len);
++	same = !err && !memcmp(sgoff_old, buf, len);
++	spin_unlock_irqrestore(&sgoff_lock, flags);
++
++	pr_info("musb sgoff: mode %u sg offset 0x%x len 0x%x %s actual_length %u first packet %u: addr %px old %px: %s\n",
++		mode, urb->sg->offset, urb->sg->length,
++		PageHighMem(sg_page(urb->sg)) ? "highmem" : "lowmem",
++		urb->actual_length, len, buf, old,
++		err ? "old address FAULTS" : same ? "same data" : "old address has OTHER data");
++
++	return mode == 1 && !err ? old : buf;
++}
++
++/*
+  * Program an HDRC endpoint as per the given URB
+  * Context: irqs blocked, controller lock held
+  */
+@@ -824,6 +864,8 @@
+ 				buf = qh->sg_miter.addr;
+ 				load_count = min_t(u32, load_count,
+ 						qh->sg_miter.length);
++				if (unlikely(READ_ONCE(sgoff_test)))
++					buf = musb_sgoff_test(urb, buf, load_count);
+ 				musb_write_fifo(hw_ep, load_count, buf);
+ 				qh->sg_miter.consumed = load_count;
+ 				sg_miter_stop(&qh->sg_miter);

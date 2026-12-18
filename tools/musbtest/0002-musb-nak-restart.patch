@@ -1,0 +1,96 @@
+Subject: [PATCH] usb: musb: host: continue a bulk URB after a NAK timeout
+
+When several bulk endpoints share one hardware endpoint, a NAK timeout
+makes musb_bulk_nak_timeout() switch to the next one. The URB that was
+interrupted is later restarted by musb_start_urb(), which uses
+urb->actual_length to continue where it stopped, but in PIO mode this
+does not work:
+
+- OUT: musb_host_tx() keeps the progress in qh->offset and sets
+  actual_length only when the URB is done. The URB is sent again from its
+  start, after packets the device has already accepted.
+
+- IN: actual_length is right, but musb_start_urb() sets qh->offset, where
+  musb_host_packet_rx() stores the data, to 0. The rest of the data
+  overwrites the start of the buffer.
+
+Save the progress of OUT URBs in actual_length, start qh->offset at
+actual_length, and pass it on as the offset. For a PIO OUT URB without
+transfer_buffer, skip that much of the scatterlist: adding the length
+to a NULL transfer_buffer would give a bad, non-NULL pointer.
+
+The offset is also used by the DMA code, which would program the start
+of the buffer for the rest of the URB. That part is not tested.
+
+Found by reading the code while fixing the PIO scatterlist offset, which
+this depends on. Not seen to happen in normal use.
+
+Tested on an LG NetCast TV (MediaTek MT5398, out-of-tree musb glue
+driver, PIO only) with one 6.12.119 kernel that has this change plus a
+debug switch for the old behavior. A debug hook did to one 4096-byte
+transfer what musb_bulk_nak_timeout() does, after 1, 2 or 5 of its 8
+packets; these were not real NAK timeouts. With this change 9 of 9 cases
+were correct (3 IN, 3 OUT from lowmem, 3 OUT from highmem). With the old
+behavior, packets in the buffer or on the USB stick:
+
+  IN,  after 1    1 2 3 4 5 6 7 -     (read succeeded, "-": not written)
+  IN,  after 2    2 3 4 5 6 7 - -     (read succeeded)
+  IN,  after 5    5 6 7 3 4 - - -     (read succeeded)
+  OUT, after 1    0 0 1 2 3 4 5 6     (then I/O error)
+
+In the OUT case the stick did not recover from the USB resets that
+followed until it was replugged, so the other old OUT cases were not run.
+
+[DO NOT SEND AS IS. Real NAK timeouts, two sticks behind a hub forced onto
+one shared endpoint, 40 s of writes each way: with this change 5 timeouts
+inside an OUT URB, the data read back was correct, but 0.9 s after the last
+one both sticks hung until the 30 s SCSI timeout, with 5 USB resets and
+"Could not flush host TX1 fifo: csr: 0183". Old behavior: 1 timeout inside
+an OUT URB, a reset 1.3 s later, 5 resets in all, the data read back was
+correct (after retries). Separate endpoints: no timeout, no reset. The
+hang is not explained.]
+
+Claude Code (Claude Opus 5.5) was used to find this, to write the fix and
+changelog, and to write the test.
+
+Fixes: 1e0320f0d460 ("USB: musb: NAK timeout scheme on bulk RX endpoint")
+Fixes: f283862f3b5c ("usb: musb: NAK timeout scheme on bulk TX endpoint")
+---
+diff --git a/drivers/usb/musb/musb_host.c b/drivers/usb/musb/musb_host.c
+index 6f78fd9..ef29ca3 100644
+--- a/drivers/usb/musb/musb_host.c
++++ b/drivers/usb/musb/musb_host.c
+@@ -225,8 +225,11 @@ musb_start_urb(struct musb *musb, int is_in, struct musb_qh *qh)
+ 		break;
+ 	default:		/* bulk, interrupt */
+ 		/* actual_length may be nonzero on retry paths */
+-		buf = urb->transfer_buffer + urb->actual_length;
+-		len = urb->transfer_buffer_length - urb->actual_length;
++		offset = urb->actual_length;
++		qh->offset = offset;
++		if (buf)
++			buf += offset;
++		len = urb->transfer_buffer_length - offset;
+ 	}
+ 
+ 	trace_musb_urb_start(musb, urb);
+@@ -814,7 +817,8 @@ static void musb_ep_program(struct musb *musb, u8 epnum,
+ 				sg_miter_start(&qh->sg_miter, urb->sg, 1,
+ 						SG_MITER_ATOMIC
+ 						| SG_MITER_FROM_SG);
+-				if (!sg_miter_next(&qh->sg_miter)) {
++				if (!sg_miter_skip(&qh->sg_miter, offset) ||
++				    !sg_miter_next(&qh->sg_miter)) {
+ 					dev_err(musb->controller,
+ 							"error: sg"
+ 							"list empty\n");
+@@ -936,6 +940,9 @@ static void musb_bulk_nak_timeout(struct musb *musb, struct musb_hw_ep *ep,
+ 	}
+ 	if (cur_qh) {
+ 		urb = next_urb(cur_qh);
++		/* TX only tracks its progress in qh->offset, RX in both */
++		if (!is_in)
++			urb->actual_length = cur_qh->offset;
+ 		if (dma_channel_status(dma) == MUSB_DMA_STATUS_BUSY) {
+ 			dma->status = MUSB_DMA_STATUS_CORE_ABORT;
+ 			musb->dma_controller->channel_abort(dma);

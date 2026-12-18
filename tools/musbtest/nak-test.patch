@@ -1,0 +1,190 @@
+--- a/drivers/usb/musb/musb_host.c
++++ b/drivers/usb/musb/musb_host.c
+@@ -81,6 +81,68 @@
+ 			u8 *buf, u32 offset, u32 len);
+ 
+ /*
++ * TEST KERNEL ONLY, not for upstream: A/B test of the NAK timeout restart.
++ * Nothing happens except on USB bus nak_bus (0: none).
++ *   nak_test  1: restart as the unpatched driver does ("before"), 2: patched ("after")
++ *   nak_arm   inject one restart into the next transfer that starts with NAK_MAGIC
++ *   nak_at    ... after this many packets
++ *   nak_mux   put all bulk endpoints of the bus on the shared one (real NAK timeouts)
++ */
++#define NAK_MAGIC "MUSB-NAK-RESTART-TEST"
++static unsigned int nak_test, nak_bus, nak_at = 2, nak_arm, nak_mux, nak_real;
++module_param(nak_test, uint, 0644);
++module_param(nak_bus, uint, 0644);
++module_param(nak_at, uint, 0644);
++module_param(nak_arm, uint, 0644);
++module_param(nak_mux, uint, 0644);
++module_param(nak_real, uint, 0644);	/* counts real mid-URB timeouts on the bus */
++static struct urb *nak_urb;
++static bool nak_rx_pending;
++
++static bool nak_on(struct urb *urb)
++{
++	return unlikely(nak_bus) && urb->dev->bus->busnum == nak_bus;
++}
++
++static bool nak_old(struct urb *urb)
++{
++	return nak_on(urb) && nak_test == 1;
++}
++
++static void nak_tag(struct urb *urb, const u8 *buf, u32 len)
++{
++	if (!nak_on(urb) || !nak_arm || !nak_test || usb_pipetype(urb->pipe) != PIPE_BULK ||
++	    len < sizeof(NAK_MAGIC) || memcmp(buf, NAK_MAGIC, sizeof(NAK_MAGIC) - 1))
++		return;
++	nak_arm = 0;
++	nak_urb = urb;
++}
++
++static void musb_start_urb(struct musb *musb, int is_in, struct musb_qh *qh);
++
++/* What musb_bulk_nak_timeout() does to a half-done PIO URB. Nothing is in the FIFO here. */
++static void nak_inject(struct musb *musb, struct musb_hw_ep *ep, struct musb_qh *qh,
++		       struct urb *urb, int is_in)
++{
++	u16 toggle;
++
++	nak_urb = NULL;
++	if (!is_in && !nak_old(urb))
++		urb->actual_length = qh->offset;
++	pr_info("musb nak: mode %u restart %s ep%d after %u of %u bytes, %s, actual_length %u\n",
++		nak_test, is_in ? "IN" : "OUT", qh->epnum, qh->offset,
++		urb->transfer_buffer_length, urb->transfer_buffer ? "buffer" : "sg (highmem)",
++		urb->actual_length);
++	toggle = musb->io.get_toggle(qh, !is_in);
++	usb_settoggle(urb->dev, qh->epnum, !is_in, toggle ? 1 : 0);
++	if (is_in)
++		ep->rx_reinit = 1;
++	else
++		ep->tx_reinit = 1;
++	musb_start_urb(musb, is_in, qh);
++}
++
++/*
+  * Clear TX fifo. Needed to avoid BABBLE errors.
+  */
+ static void musb_h_tx_flush_fifo(struct musb_hw_ep *ep)
+@@ -224,8 +286,11 @@
+ 		break;
+ 	default:		/* bulk, interrupt */
+ 		/* actual_length may be nonzero on retry paths */
+-		buf = urb->transfer_buffer + urb->actual_length;
+-		len = urb->transfer_buffer_length - urb->actual_length;
++		offset = nak_old(urb) && is_in ? 0 : urb->actual_length;
++		qh->offset = offset;
++		if (buf)
++			buf += offset;
++		len = urb->transfer_buffer_length - offset;
+ 	}
+ 
+ 	trace_musb_urb_start(musb, urb);
+@@ -278,6 +343,9 @@
+ __releases(musb->lock)
+ __acquires(musb->lock)
+ {
++	if (unlikely(nak_urb == urb))
++		nak_urb = NULL;
++
+ 	trace_musb_urb_gb(musb, urb);
+ 
+ 	usb_hcd_unlink_urb_from_ep(musb->hcd, urb);
+@@ -486,6 +554,10 @@
+ 	}
+ 
+ 	musb_read_fifo(hw_ep, length, buf);
++	if (urb->actual_length == length)
++		nak_tag(urb, buf, length);
++	if (unlikely(nak_urb == urb) && !done && qh->offset == nak_at * qh->maxpacket)
++		nak_rx_pending = true;
+ 
+ 	csr = musb_readw(epio, MUSB_RXCSR);
+ 	csr |= MUSB_RXCSR_H_WZC_BITS;
+@@ -494,7 +566,7 @@
+ 	else {
+ 		/* REVISIT this assumes AUTOCLEAR is never set */
+ 		csr &= ~(MUSB_RXCSR_RXPKTRDY | MUSB_RXCSR_H_REQPKT);
+-		if (!done)
++		if (!done && !nak_rx_pending)
+ 			csr |= MUSB_RXCSR_H_REQPKT;
+ 		musb_writew(epio, MUSB_RXCSR, csr);
+ 	}
+@@ -814,7 +886,8 @@
+ 				sg_miter_start(&qh->sg_miter, urb->sg, 1,
+ 						SG_MITER_ATOMIC
+ 						| SG_MITER_FROM_SG);
+-				if (!sg_miter_next(&qh->sg_miter)) {
++				if (!sg_miter_skip(&qh->sg_miter, offset) ||
++				    !sg_miter_next(&qh->sg_miter)) {
+ 					dev_err(musb->controller,
+ 							"error: sg"
+ 							"list empty\n");
+@@ -824,11 +897,14 @@
+ 				buf = qh->sg_miter.addr;
+ 				load_count = min_t(u32, load_count,
+ 						qh->sg_miter.length);
++				nak_tag(urb, buf, load_count);
+ 				musb_write_fifo(hw_ep, load_count, buf);
+ 				qh->sg_miter.consumed = load_count;
+ 				sg_miter_stop(&qh->sg_miter);
+-			} else
++			} else {
++				nak_tag(urb, buf, load_count);
+ 				musb_write_fifo(hw_ep, load_count, buf);
++			}
+ 		}
+ finish:
+ 		/* re-enable interrupt */
+@@ -936,6 +1012,15 @@
+ 	}
+ 	if (cur_qh) {
+ 		urb = next_urb(cur_qh);
++		/* TX only tracks its progress in qh->offset, RX in both */
++		if (nak_on(urb) && cur_qh->offset) {
++			nak_real++;
++			pr_info_ratelimited("musb nak: REAL timeout mode %u %s ep%d after %u of %u bytes\n",
++				nak_test, is_in ? "IN" : "OUT", cur_qh->epnum,
++				cur_qh->offset, urb->transfer_buffer_length);
++		}
++		if (!is_in && !nak_old(urb))
++			urb->actual_length = cur_qh->offset;
+ 		if (dma_channel_status(dma) == MUSB_DMA_STATUS_BUSY) {
+ 			dma->status = MUSB_DMA_STATUS_CORE_ABORT;
+ 			musb->dma_controller->channel_abort(dma);
+@@ -1419,6 +1504,11 @@
+ 		return;
+ 	}
+ 
++	if (unlikely(nak_urb == urb) && qh->offset == nak_at * qh->maxpacket) {
++		nak_inject(musb, hw_ep, qh, urb, 0);
++		return;
++	}
++
+ 	/*
+ 	 * PIO: start next packet in this URB.
+ 	 *
+@@ -1976,6 +2066,11 @@
+ 			} else {
+ 				done = musb_host_packet_rx(musb, urb,
+ 						epnum, iso_err);
++				if (nak_rx_pending) {
++					nak_rx_pending = false;
++					nak_inject(musb, hw_ep, qh, urb, 1);
++					return;
++				}
+ 			}
+ 			musb_dbg(musb, "read %spacket", done ? "last " : "");
+ 		}
+@@ -2077,6 +2172,8 @@
+ 			best_end = epnum;
+ 		}
+ 	}
++	if (nak_mux && nak_on(urb) && qh->type == USB_ENDPOINT_XFER_BULK)
++		best_end = -1;
+ 	/* use bulk reserved ep1 if no other ep is free */
+ 	if (best_end < 0 && qh->type == USB_ENDPOINT_XFER_BULK) {
+ 		hw_ep = musb->bulk_ep;

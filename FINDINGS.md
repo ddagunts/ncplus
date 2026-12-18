@@ -947,14 +947,28 @@ Cause unknown (btmon not used: it would record keystrokes).
 
 ## Next steps
 
-- On the TV: test Settings, Terminal, Remote Desktop and QML. Confirm the media player and RetroArch visually. Live-test nclite.
-- Kernel modules: tun, cifs (check `input_dev`-style struct offsets against LG's code first, as for xpadone).
-- Mute while the screen saver is dark (no extra procmgr registrations: those can't be unregistered).
-- Investigate the intermittent audio-init segfault. Wi-Fi stalls after large uploads (try Ethernet).
-- Wi-Fi: soak-test `ncnetkeep` over hours. Find why the firmware drops group-addressed frames (true root cause).
-- Magic Remote pointer, ScummVM, a file browser.
-- Newer kernel: research only (LG's display/GPU/Wi-Fi drivers are binary modules for 3.0.13). `nckexec.ko`
-  warm-boots from RAM, but only ever try a non-stock kernel on a TV that passes `ncpreflight`.
+Open items under mainline (rewritten 2026-12-17; the stock-era list it replaces is in git history). Only ever boot a
+new kernel on a TV that passes `ncpreflight`.
+
+- Not working at all: the tuner, the HDMI inputs, interlaced video, hardware decoding of anything but H.264.
+- GPU: no desktop integration (X11, Wayland, GBM, Mesa), so no GPU windows and no WebGL. On screen means full screen.
+  An accelerated desktop has to scan GPU memory out directly (readback is 14 MB/s). powervr_sgx can't drive the
+  SGX544 (USSE2). Make `mt5398_sgx`'s `id` check `MASTER_SOFT_RESET` before reading core registers. Open questions
+  in docs/sgx544.md.
+- Audio: why the DSP sends 0xf3/0xf7 after about a day (the driver now answers them). Maybe cap the top of the volume
+  range lower (about -15 dB). Music under a film: 114 sink xruns, film clock 0.97x. PipeWire has no rtkit.
+- Films from a share: about one dropped frame a minute and 0.1-0.8 s jitter spikes (cause not known). The 16 MB
+  `min_free_kbytes` fix rests on one 15-minute run. First film after a boot takes up to 28 s (CMA migration: not verified).
+- Wi-Fi: why the firmware drops group-addressed frames (root cause behind `ncnetkeep`). linux-firmware's
+  5.90.188.22 is older than LG's 6.30.100.15. Two Wi-Fi interfaces on one subnet: ARP flux, no policy routing.
+- musb: the restart of a NAK-timed-out bulk URB (draft `tools/musbtest/0002-musb-nak-restart.patch` not enough;
+  resets and `Could not flush host TX1 fifo` unexplained). Send patch 0007 upstream (`tools/submit-musb-patch.sh`).
+- Bluetooth: the BLE keyboard reconnects every few seconds (set aside, it types fine). Firmware for Realtek and
+  Broadcom dongles.
+- Power and display: LG's shutdown steps not done (eMMC power-off notification, HDMI switch, audio). Backlight is
+  on/off only. No hardware cursor. No OSD vsync interrupt (vblank is a 60 Hz hrtimer). `xrgb_mix` untested.
+- Boot: `blueman-mechanism` took 36 s on 2026-11-24, the last unit before graphical.target (not re-measured).
+- Apps: Magic Remote pointer, ScummVM, a file browser.
 
 ## Project layout
 
