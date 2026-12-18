@@ -1,0 +1,31 @@
+diff --git a/drivers/iio/light/Kconfig b/drivers/iio/light/Kconfig
+--- a/drivers/iio/light/Kconfig
++++ b/drivers/iio/light/Kconfig
+@@ -422,6 +422,16 @@
+ 	  This driver can also be built as a module.  If so, the module
+ 	  will be called ltr390.
+ 
++config LG_MICOM_ALS
++	tristate "LG NetCast ambient light sensor (MICOM)"
++	depends on MFD_LG_MICOM
++	help
++	  Say Y here for the ambient light sensor ("Intelligent Sensor") of
++	  LG NetCast TVs, read through the TV's MICOM over I2C.
++
++	  This driver can also be built as a module.  If so, the module
++	  will be called lg-micom-als.
++
+ config LTR501
+ 	tristate "LTR-501ALS-01 light sensor"
+ 	depends on I2C
+diff --git a/drivers/iio/light/Makefile b/drivers/iio/light/Makefile
+--- a/drivers/iio/light/Makefile
++++ b/drivers/iio/light/Makefile
+@@ -36,6 +36,7 @@
+ obj-$(CONFIG_ISL76682)		+= isl76682.o
+ obj-$(CONFIG_JSA1212)		+= jsa1212.o
+ obj-$(CONFIG_SENSORS_LM3533)	+= lm3533-als.o
++obj-$(CONFIG_LG_MICOM_ALS)	+= lg-micom-als.o
+ obj-$(CONFIG_LTR390)		+= ltr390.o
+ obj-$(CONFIG_LTR501)		+= ltr501.o
+ obj-$(CONFIG_LTRF216A)		+= ltrf216a.o

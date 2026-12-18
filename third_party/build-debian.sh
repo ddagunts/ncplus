@@ -163,7 +163,7 @@ mmdebstrap --mode=unshare --variant=minbase --architectures=armhf,armel \
 	--customize-hook='echo "en_US.UTF-8 UTF-8" > "$1/etc/locale.gen" && chroot "$1" locale-gen' \
 	--customize-hook='sed -i "s/^AcceptEnv LANG LC_\\* /AcceptEnv /" "$1/etc/ssh/sshd_config" && ! grep -q "^AcceptEnv.*LANG" "$1/etc/ssh/sshd_config"' \
 	--customize-hook='ln -sf /run/systemd/resolve/stub-resolv.conf "$1/etc/resolv.conf"' \
-	--customize-hook='chroot "$1" systemctl enable systemd-networkd.service systemd-resolved.service systemd-timesyncd.service ssh.service netcast-autoreboot.service netcast-gfxtest.service netcast-pvr.service lightdm.service netcast-rclocal.service netcast-btstate.service netcast-hostname.service' \
+	--customize-hook='chroot "$1" systemctl enable systemd-networkd.service systemd-resolved.service systemd-timesyncd.service ssh.service netcast-autoreboot.service netcast-gfxtest.service netcast-pvr.service lightdm.service netcast-rclocal.service netcast-btstate.service netcast-hostname.service netcast-autobrightness.service' \
 	--customize-hook='chroot "$1" systemctl mask systemd-firstboot.service systemd-pstore.service' \
 	--customize-hook='chroot "$1" systemctl disable wpa_supplicant.service' \
 	--customize-hook='chroot "$1" systemctl disable rpcbind.service rpcbind.socket nfs-blkmap.service' \

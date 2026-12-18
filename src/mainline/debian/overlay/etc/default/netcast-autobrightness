@@ -1,0 +1,13 @@
+# netcast-autobrightness: the backlight follows the room light (the TV's light sensor).
+# Then: sudo systemctl restart netcast-autobrightness. Off: sudo systemctl disable --now netcast-autobrightness
+#
+# Backlight in a dark room and in a bright one, 1-100 (the duty in percent; LG's own
+# Backlight 0..100 is about 5..35)
+MIN=5
+MAX=60
+# Sensor readings for "dark" and "bright" (see: cat /sys/bus/iio/devices/iio:device0/in_intensity_green_raw).
+# Measured on one TV: room light ~750, a hand over the sensor ~170, a phone torch ~2700.
+DARK=40
+BRIGHT=1500
+# Seconds over which the reading is averaged
+SMOOTH=4

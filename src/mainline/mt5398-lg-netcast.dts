@@ -355,6 +355,11 @@
 				ir-receiver {
 					compatible = "lg,netcast-micom-ir";
 				};
+
+				/* "Intelligent Sensor": enable {0x56,110,110,1} + {0x78,1}, data at 0xf8 */
+				light-sensor {
+					compatible = "lg,netcast-micom-light-sensor";
+				};
 			};
 		};
 

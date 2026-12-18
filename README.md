@@ -73,7 +73,7 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | Video | H.264 decoded by the TV's hardware and shown full screen on its video plane, with no copy in between: Parole plays files that way, with sound. Smooth up to 1080p at 60 fps; 1080p films at 23.976/24 fps switch the panel to 48 Hz and 25/50 fps to 50 Hz, so every frame stays up equally long. Other codecs on the CPU |
 | Network shares | SMB 2.1/3 and NFS (v3, v4) clients |
 | Containers | podman and podman-compose, as root or as `tv` (rootless: pasta networking, overlay storage). ARM 32-bit (linux/arm/v7) images only |
-| Backlight | brightness 1-100, and off |
+| Backlight | brightness 1-100, and off; follows the room light (light sensor) |
 | LG remote | an ordinary input device (LG's own remotes only). Power shuts Debian down and puts the TV in standby. Three presses within 30 s force it off |
 | Reboot, watchdog | both restart LG's system, which then starts Linux again ([Autostart](#autostart)). The kernel log survives in RAM |
 
@@ -334,11 +334,19 @@ echo 4 | sudo tee /sys/class/backlight/micom/bl_power    # off
 echo 0 | sudo tee /sys/class/backlight/micom/bl_power    # on
 ```
 
-Set the brightness, from 1 (dimmest) to 100. Debian keeps it across reboots. Until you set one, it starts at
-the level LG's system was using (its Picture > Backlight setting):
+Set the brightness, from 1 (dimmest) to 100:
 
 ```sh
 echo 50 | sudo tee /sys/class/backlight/micom/brightness
+```
+
+The brightness follows the room light by default, from the TV's light sensor (LG's "Intelligent Sensor"). A level
+you set by hand stays as an offset: brighter or darker than it would be, still following the light. The range and
+speed are in `/etc/default/netcast-autobrightness`. To switch it off and keep a fixed brightness (Debian then keeps
+the level across reboots):
+
+```sh
+sudo systemctl disable --now netcast-autobrightness
 ```
 
 Show plain black with the backlight on (Enter closes it). The mouse pointer stays visible:

@@ -1,0 +1,127 @@
+#!/usr/bin/python3
+# netcast-autobrightness: the panel backlight follows the room light, from the TV's ambient
+# light sensor ("Intelligent Sensor", lg-micom-als) to /sys/class/backlight/micom.
+#
+# The reading is smoothed over a few seconds and mapped on a log scale: at or below DARK the
+# backlight is MIN, at or above BRIGHT it is MAX. The level moves a step at a time, so changes
+# are gradual. Settings: /etc/default/netcast-autobrightness.
+#
+# Setting the brightness by hand (echo N > .../brightness, a desktop slider) is kept as an
+# offset: the backlight still follows the light, that much brighter or darker, until the
+# service restarts. While the screen is blanked (bl_power not 0) nothing is written.
+# Without a sensor it waits a minute for one, then exits.
+import glob
+import math
+import os
+import sys
+import time
+
+BL = "/sys/class/backlight/micom"
+CONF = "/etc/default/netcast-autobrightness"
+SET = {"MIN": 5, "MAX": 60, "DARK": 40, "BRIGHT": 1500, "CHANNEL": "green", "SMOOTH": 4.0}
+TICK = 0.25	# seconds
+STEP = 2	# brightness per tick, at most (8 a second)
+HYST = 2	# don't chase changes smaller than this
+
+
+def log(*a):
+	print("netcast-autobrightness:", *a, flush=True)
+
+
+def settings():
+	s = dict(SET)
+	try:
+		for line in open(CONF):
+			line = line.split("#", 1)[0].strip()
+			if "=" not in line:
+				continue
+			k, v = (x.strip().strip('"') for x in line.split("=", 1))
+			if k in s:
+				s[k] = type(SET[k])(v)
+	except FileNotFoundError:
+		pass
+	except ValueError as e:
+		log("bad setting in", CONF, e, "- using the defaults")
+		s = dict(SET)
+	s["MIN"] = max(1, min(100, s["MIN"]))
+	s["MAX"] = max(s["MIN"], min(100, s["MAX"]))
+	s["DARK"] = max(1, s["DARK"])
+	s["BRIGHT"] = max(s["DARK"] + 1, s["BRIGHT"])
+	return s
+
+
+def sensor(channel):
+	for d in glob.glob("/sys/bus/iio/devices/iio:device*"):
+		try:
+			if open(d + "/name").read().strip() == "lg-micom-als":
+				return d + "/in_intensity_%s_raw" % channel
+		except OSError:
+			pass
+	return None
+
+
+def rd(path):
+	with open(path) as f:
+		return int(f.read())
+
+
+def wr(path, v):
+	with open(path, "w") as f:
+		f.write("%d\n" % v)
+
+
+def target(s, light):
+	x = (math.log(max(light, 1)) - math.log(s["DARK"])) / (math.log(s["BRIGHT"]) - math.log(s["DARK"]))
+	x = max(0.0, min(1.0, x))
+	return round(s["MIN"] + x * (s["MAX"] - s["MIN"]))
+
+
+def main():
+	s = settings()
+	path = None
+	for _ in range(60):
+		path = sensor(s["CHANNEL"])
+		if path and os.path.exists(BL + "/brightness"):
+			break
+		time.sleep(1)
+	else:
+		log("no light sensor (lg-micom-als) or backlight; nothing to do")
+		return 0
+	log("sensor %s, brightness %d..%d for light %d..%d" % (path, s["MIN"], s["MAX"], s["DARK"], s["BRIGHT"]))
+
+	alpha = 1 - math.exp(-TICK / max(s["SMOOTH"], TICK))
+	light = float(rd(path))
+	offset = 0
+	goal = None		# brightness the light asks for, offset included
+	mine = None		# what this service last wrote
+	errors = 0
+	while True:
+		try:
+			light += alpha * (rd(path) - light)
+			now = rd(BL + "/brightness")
+			if mine is not None and now != mine:
+				offset = now - target(s, light)
+				log("brightness set to %d by hand: offset %+d" % (now, offset))
+				goal = mine = now
+			want = max(1, min(100, target(s, light) + offset))
+			if goal is None or abs(want - goal) >= HYST or want in (s["MIN"], s["MAX"]):
+				goal = want
+			if rd(BL + "/bl_power") == 0 and now != goal:
+				nxt = now + max(-STEP, min(STEP, goal - now))
+				wr(BL + "/brightness", nxt)
+				mine = nxt
+			elif mine is None:
+				mine = now
+			errors = 0
+		except OSError as e:
+			errors += 1
+			if errors in (1, 100):
+				log("read/write failed:", e)
+			if errors > 400:	# 100 s: the sensor or backlight went away
+				log("giving up")
+				return 1
+		time.sleep(TICK)
+
+
+if __name__ == "__main__":
+	sys.exit(main())

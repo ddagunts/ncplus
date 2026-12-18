@@ -1,0 +1,13 @@
+# The panel backlight follows the room light (netcast-autobrightness), after systemd-backlight
+# has restored the saved level. Settings: /etc/default/netcast-autobrightness.
+[Unit]
+Description=NetCast: backlight brightness from the light sensor
+After=systemd-backlight@backlight:micom.service
+
+[Service]
+ExecStart=/usr/local/sbin/netcast-autobrightness
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

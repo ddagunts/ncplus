@@ -984,6 +984,28 @@ duty in percent, 0 = off through the MICOM, period and phase as LG left them. Tr
 - LG's BusyBox 1.18 shell does signed 32-bit arithmetic: `$((0xf0029100))` overflows, so build devmem addresses as
   strings (`printf "%s%03x" 0xf0034 $off`).
 
+## Light sensor and auto-brightness (2026-12-18, works under mainline)
+
+**Result:** the TV's "Intelligent Sensor" (LG's "Eye Q", offered in LG's Picture > Energy Saving on this TV) is read
+through the MICOM. `lg-micom-als` (IIO, module) enables it and exposes `in_intensity_{red,green,blue}_raw` under
+`/sys/bus/iio/devices/iio:device0` (name `lg-micom-als`); `netcast-autobrightness` (service, settings in
+`/etc/default/netcast-autobrightness`) maps the green word to the backlight. Tried on the TV (Image abd7d3fe, DTB
+e6382e2d, user watching): covering the sensor dims the screen to MIN, uncovering brightens it again, gradually.
+
+- LG's code (RELEASE, `DDI_MICOM_EnableRGBSensor` 0x2f14bc, `MICOM_GetRGBSensor` 0x2f13a4): type = register 0xf9
+  (1 byte), data = register 0xf8 (6 bytes, three big-endian words LG calls R, G, B), both as a write of the register
+  and a read in one transfer (like 0xc0 for the remote). Unknown registers answer `ff`; 0xf8/0xf9 answer `00`.
+- Enable: `{0x56, ADC gain, init value, gain != 256}`, 200 ms, `{0x78, 1}`. Without it the words read 0, and with
+  LG's 3-byte fallback `{0x56, 0x0a, 0x06}` too. Gain and init come from `DDI_PQL_GetEyeQSensorADCGain` /
+  `...InitValue`, a table at 0xb37b40 (84 bytes per entry, offset by sensor type). This MICOM reports type 0, which
+  LG maps to its type 2: gain 110, init 110.
+- Readings (green, blue; red stays 0): room light 175 or 750 (two lightings), a hand over the sensor 97-170, a phone
+  torch 2700/1480. Not calibrated to lux; LG converts with its own curves (`gEyeQLuxDimCurveTbl`).
+- The service: smoothed over SMOOTH (4 s), log scale from DARK (40) = MIN (5) to BRIGHT (1500) = MAX (60), at most
+  8 steps a second, nothing written while `bl_power` is off. A brightness set by hand is kept as an offset.
+- `OSA_MD_IsDigitalEye` (model info at 0xf03ae0 + 0xd8 in LG's process) is LG's per-model "has the sensor" flag;
+  the driver instead checks that 0xf9 doesn't answer `ff`.
+
 ## Mainline Bluetooth keyboards (2026-11-24, pairs on the TV, link keeps dropping)
 
 First boot (2026-11-24, read over SSH): an Actions dongle (10d7:b012, full speed, no firmware needed)
@@ -1028,7 +1050,7 @@ new kernel on a TV that passes `ncpreflight`.
   firmware is in the image since 2026-12-17 (21 files, 1.1 MB, no Realtek dongle tried yet). Broadcom dongles' .hcd
   patches aren't in linux-firmware.
 - Power and display: LG's shutdown steps not done (eMMC power-off notification, HDMI switch, audio). Backlight is
-  brightness 1-100 since 2026-12-18 (see "Backlight brightness"). No hardware cursor. No OSD vsync interrupt (vblank is a 60 Hz hrtimer). `xrgb_mix` untested.
+  brightness 1-100 since 2026-12-18 (see "Backlight brightness"), following the light sensor (see "Light sensor and auto-brightness"). No hardware cursor. No OSD vsync interrupt (vblank is a 60 Hz hrtimer). `xrgb_mix` untested.
 - Boot (2026-12-17, first boot of a new image: 2 min 17 s): `blueman-mechanism` 45 s, the last unit before
   graphical.target, is now disabled (D-Bus starts it on first use, 3.8 s idle). `ldconfig.service` 28 s and the journal
   catalog ran because the image's `/etc/.updated` was older than `/usr`: the build now runs them.
