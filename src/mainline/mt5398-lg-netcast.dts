@@ -345,9 +345,10 @@
 				compatible = "lg,netcast-micom";
 				reg = <0x29>;
 
-				/* {0x36,0,0} on, {0x37,0,0} off */
+				/* {0x36,0,0} on, {0x37,0,0} off; brightness on the scan PWM */
 				backlight: backlight {
 					compatible = "lg,netcast-micom-backlight";
+					mediatek,dimming = <&scan_pwm>;
 				};
 
 				/* register 0xc0: {event, NEC command, ~command} */
@@ -355,6 +356,16 @@
 					compatible = "lg,netcast-micom-ir";
 				};
 			};
+		};
+
+		/*
+		 * Scan PWM, the panel's backlight dimming (LG's "VBR" ports): channels 1 and 2
+		 * (start/high/low at +0x08..+0x1c, in pixel clocks), loaded by a pulse of +0x04
+		 * bit 10. LG's system leaves them running; lg-micom-bl only changes the duty.
+		 */
+		scan_pwm: pwm@f0034200 {
+			compatible = "mediatek,mt5398-scan-pwm";
+			reg = <0xf0034200 0x80>;
 		};
 
 		/*
