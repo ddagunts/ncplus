@@ -1006,6 +1006,28 @@ e6382e2d, user watching): covering the sensor dims the screen to MIN, uncovering
 - `OSA_MD_IsDigitalEye` (model info at 0xf03ae0 + 0xd8 in LG's process) is LG's per-model "has the sensor" flag;
   the driver instead checks that 0xf9 doesn't answer `ff`.
 
+## TV tuner: first look (2026-12-18, nothing tuned yet)
+
+**Result so far:** this TV's digital demodulator is MediaTek's, inside the MT5398, not one of LG's LGDT chips. Mainline
+has drivers for the tuner family (si2157) but none for this demodulator, so tuning needs a new driver built from
+LG's `dtv_driver_adpt.ko`.
+
+- LG's software (RELEASE) supports Si2156/2158/2176/2178 tuners (LGIT modules) and LGDT3305/3306 demodulators, plus a
+  MediaTek path (`TU_NTSC_MTK_*`, `DDI_DEMOD_*`). Handles `I2C_DEV_D_TU`, `I2C_DEV_A_TU` (`_TU_ProbeDTV` 0x217820
+  reads the address from the handle at runtime: no static table).
+- SIF bus 1 (osda2, CKGEN +0x604 [1:0] = 1) is now an adapter of its own (`i2c-mt5398-sif` bus children, shared lock;
+  DT node `i2c-bus1`). A 1-byte read at every address answers at **0x60, 0x64, 0x68, 0x70** only (7-bit); first bytes
+  00, 00, 01, 00. Nothing at 0x0e/0x59, so no LGDT3305/3306A.
+- 0x60 is the Si2157-family address. It ACKs, but `GET_PART_INFO` (0x02) reads 13 zero bytes, also after si2157's
+  Si2158 `POWER_UP` (0xc0 ...): CTS never set. Not explained yet: the tuner may be behind the demodulator's I2C
+  bypass (`DTD_TunerBypassI2C` -> `TunerBypassI2C` -> a context callback), or 0x60-0x70 may be something else.
+- MediaTek's digital demodulator ("DTD"; "ATD" is the analog one): `DTD_GetReg` -> `u1I2cDemRead` ->
+  `ICtrlBus_RiscDemRead`, i.e. registers, not I2C. Base **0xf002b000** (`ICtrlBus_Init`, .data+0x3fdb4). Byte access
+  through a mask word at `+0x4b4` and the word at `reg & ~3`; `+0x4bc` status. A RISC core runs MediaTek firmware:
+  `ICtrlBus_Risc_LoadCode`, `ICtrlBus_Risc_HostWriteCmd`/`HostReadRsp`. Strings also name MT5135/MT5396/MT5112.
+- Kernel config now has DVB core, si2157, lgdt3305, lgdt3306a and i2c-mux as modules (Image 0cf0479d, DTB 7c829d8e,
+  booted 2026-12-18, the MICOM on bus 2 unaffected). The lgdt drivers turn out not to be needed.
+
 ## Mainline Bluetooth keyboards (2026-11-24, pairs on the TV, link keeps dropping)
 
 First boot (2026-11-24, read over SSH): an Actions dongle (10d7:b012, full speed, no firmware needed)

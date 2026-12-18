@@ -22,6 +22,10 @@
  * stretching on, the divider is reduced by 6 (2 x the deglitch level) for the same rate.
  *
  * Polled: TRI is short-lived (an 8-byte command takes ~0.8 ms at 100 kHz).
+ *
+ * More buses on the same master: child nodes with compatible "mediatek,mt5398-sif-bus" and
+ * their own "mediatek,sif-bus" (e.g. bus 1, the tuner's) become adapters of their own. All
+ * adapters share one lock, since each transfer re-selects the pads.
  */
 
 #include <linux/bitfield.h>
@@ -30,6 +34,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 
@@ -61,21 +66,27 @@
 #define SIF_PAGE		8
 
 struct sif {
-	struct i2c_adapter adap;
 	struct device *dev;
 	void __iomem *base;
 	void __iomem *pinmux;		/* CKGEN +0x600, +0x604 */
-	u32 bus;
-	u32 div;
+	struct mutex lock;		/* the master, for all buses */
 	bool atomic;			/* power-off: no sleeping */
 };
 
+/* One adapter per SIF bus: the pads it selects and its clock. */
+struct sif_bus {
+	struct i2c_adapter adap;
+	struct sif *s;
+	u32 bus;
+	u32 div;
+};
+
 /* SIF_MtkCfgPinSetFunc() of the stock module for buses 0..2. */
-static void sif_pinmux(struct sif *s)
+static void sif_pinmux(struct sif *s, u32 bus)
 {
 	u32 a = readl(s->pinmux), b = readl(s->pinmux + 4);
 
-	switch (s->bus) {
+	switch (bus) {
 	case 0:		/* osda0/oscl0: a[19:18] = 1, a[21:20] != 2, b[1:0] != 1 */
 		if ((a & GENMASK(21, 20)) == 0x00200000)
 			a &= ~GENMASK(21, 20);
@@ -125,17 +136,18 @@ static int sif_cmd(struct sif *s, unsigned int mode, unsigned int len)
 	return FIELD_GET(CTRL1_ACK, v);
 }
 
-static void sif_setup(struct sif *s)
+static void sif_setup(struct sif_bus *b)
 {
+	struct sif *s = b->s;
 	u32 v = readl(s->base + SIF_CTRL0);
 
 	/* as the stock module: open drain, clock stretching, deglitch on */
 	v &= ~(CTRL0_CLK_DIV | CTRL0_DEGLITCH | CTRL0_ODRAIN_OFF);
-	v |= FIELD_PREP(CTRL0_CLK_DIV, s->div - 2 * DEGLITCH_LEVEL) |
+	v |= FIELD_PREP(CTRL0_CLK_DIV, b->div - 2 * DEGLITCH_LEVEL) |
 	     FIELD_PREP(CTRL0_DEGLITCH, DEGLITCH_LEVEL) |
 	     CTRL0_DEGLITCH_EN | CTRL0_STRETCH | CTRL0_EN;
 	writel(v, s->base + SIF_CTRL0);
-	sif_pinmux(s);
+	sif_pinmux(s, b->bus);
 }
 
 static int sif_write(struct sif *s, const u8 *buf, unsigned int len)
@@ -180,13 +192,13 @@ static int sif_read(struct sif *s, u8 *buf, unsigned int len)
 	return 0;
 }
 
-static int sif_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
+static int __sif_xfer(struct sif_bus *b, struct i2c_msg *msgs, int num)
 {
-	struct sif *s = i2c_get_adapdata(adap);
+	struct sif *s = b->s;
 	int i, ret = 0;
 	u32 v;
 
-	sif_setup(s);
+	sif_setup(b);
 	v = readl(s->base + SIF_CTRL0);
 	if (!(v & CTRL0_SCL) || !(v & CTRL0_SDA)) {
 		sif_cmd(s, MODE_STOP, 0);	/* as LG: try to release the bus first */
@@ -217,15 +229,26 @@ static int sif_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 	return ret ? ret : num;
 }
 
+static int sif_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
+{
+	struct sif_bus *b = i2c_get_adapdata(adap);
+	int ret;
+
+	mutex_lock(&b->s->lock);
+	ret = __sif_xfer(b, msgs, num);
+	mutex_unlock(&b->s->lock);
+	return ret;
+}
+
 /* Only for the last commands before power-off: interrupts off, nothing else running. */
 static int sif_xfer_atomic(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 {
-	struct sif *s = i2c_get_adapdata(adap);
+	struct sif_bus *b = i2c_get_adapdata(adap);
 	int ret;
 
-	s->atomic = true;
-	ret = sif_xfer(adap, msgs, num);
-	s->atomic = false;
+	b->s->atomic = true;
+	ret = __sif_xfer(b, msgs, num);
+	b->s->atomic = false;
 	return ret;
 }
 
@@ -244,44 +267,77 @@ static const struct i2c_adapter_quirks sif_quirks = {
 	.flags = I2C_AQ_NO_ZERO_LEN,
 };
 
+/* An adapter for the bus that "np" (the controller's node or a bus child) describes. */
+static int sif_add_bus(struct sif *s, struct device_node *np)
+{
+	struct device *dev = s->dev;
+	struct sif_bus *b;
+	u32 hz = 100000;
+
+	b = devm_kzalloc(dev, sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	b->s = s;
+	if (of_property_read_u32(np, "mediatek,sif-bus", &b->bus) || b->bus > 2)
+		return dev_err_probe(dev, -EINVAL, "%pOF: mediatek,sif-bus must be 0, 1 or 2\n", np);
+	of_property_read_u32(np, "clock-frequency", &hz);
+	b->div = clamp(DIV_ROUND_UP(SIF_REF_HZ, hz ? hz : 1), 2u * DEGLITCH_LEVEL + 2,
+		       (u32)FIELD_MAX(CTRL0_CLK_DIV));
+	dev_info(dev, "bus %u, div %u (%u Hz)\n", b->bus, b->div, SIF_REF_HZ / b->div);
+
+	b->adap.owner = THIS_MODULE;
+	b->adap.algo = &sif_algo;
+	b->adap.quirks = &sif_quirks;
+	b->adap.retries = 1;
+	b->adap.dev.parent = dev;
+	b->adap.dev.of_node = np;
+	snprintf(b->adap.name, sizeof(b->adap.name), "MT5398 SIF bus %u", b->bus);
+	i2c_set_adapdata(&b->adap, b);
+	return devm_i2c_add_adapter(dev, &b->adap);
+}
+
 static int sif_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct device_node *np;
 	struct sif *s;
-	u32 hz = 100000;
+	int ret;
 
 	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
 	s->dev = dev;
+	mutex_init(&s->lock);
 	s->base = devm_platform_ioremap_resource_byname(pdev, "sif");
 	if (IS_ERR(s->base))
 		return PTR_ERR(s->base);
 	s->pinmux = devm_platform_ioremap_resource_byname(pdev, "pinmux");
 	if (IS_ERR(s->pinmux))
 		return PTR_ERR(s->pinmux);
-	if (of_property_read_u32(dev->of_node, "mediatek,sif-bus", &s->bus) || s->bus > 2)
-		return dev_err_probe(dev, -EINVAL, "mediatek,sif-bus must be 0, 1 or 2\n");
-	of_property_read_u32(dev->of_node, "clock-frequency", &hz);
-	s->div = clamp(DIV_ROUND_UP(SIF_REF_HZ, hz ? hz : 1), 2u * DEGLITCH_LEVEL + 2,
-		       (u32)FIELD_MAX(CTRL0_CLK_DIV));
-
-	dev_info(dev, "bus %u, div %u (%u Hz); as left: ctrl0 %08x ctrl1 %08x pinmux %08x %08x\n",
-		 s->bus, s->div, SIF_REF_HZ / s->div, readl(s->base + SIF_CTRL0),
-		 readl(s->base + SIF_CTRL1), readl(s->pinmux), readl(s->pinmux + 4));
-
-	s->adap.owner = THIS_MODULE;
-	s->adap.algo = &sif_algo;
-	s->adap.quirks = &sif_quirks;
-	s->adap.retries = 1;
-	s->adap.dev.parent = dev;
-	s->adap.dev.of_node = dev->of_node;
-	snprintf(s->adap.name, sizeof(s->adap.name), "MT5398 SIF bus %u", s->bus);
-	i2c_set_adapdata(&s->adap, s);
 	platform_set_drvdata(pdev, s);
-	sif_setup(s);
 
-	return devm_i2c_add_adapter(dev, &s->adap);
+	dev_info(dev, "as left: ctrl0 %08x ctrl1 %08x pinmux %08x %08x\n",
+		 readl(s->base + SIF_CTRL0), readl(s->base + SIF_CTRL1),
+		 readl(s->pinmux), readl(s->pinmux + 4));
+
+	/* the bus children aren't I2C devices of the controller's own bus */
+	for_each_available_child_of_node(dev->of_node, np)
+		if (of_device_is_compatible(np, "mediatek,mt5398-sif-bus"))
+			of_node_set_flag(np, OF_POPULATED);
+
+	ret = sif_add_bus(s, dev->of_node);
+	if (ret)
+		return ret;
+	for_each_available_child_of_node(dev->of_node, np) {
+		if (!of_device_is_compatible(np, "mediatek,mt5398-sif-bus"))
+			continue;
+		ret = sif_add_bus(s, np);
+		if (ret) {
+			of_node_put(np);
+			return ret;
+		}
+	}
+	return 0;
 }
 
 static const struct of_device_id sif_of_match[] = {

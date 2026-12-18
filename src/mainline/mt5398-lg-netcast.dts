@@ -340,6 +340,19 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 
+			/*
+			 * SIF bus 1 = the osda2/oscl2 pads (CKGEN +0x604 [1:0] = 1), MediaTek's tuner
+			 * bus: the TV's tuner and demodulator (Si2158/Si2178 and LGDT3305/3306A in
+			 * LG's software). Same master, its own adapter.
+			 */
+			tuner_i2c: i2c-bus1 {
+				compatible = "mediatek,mt5398-sif-bus";
+				mediatek,sif-bus = <1>;
+				clock-frequency = <100000>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+
 			/* LG's MICOM (standby MCU): 8-bit address 0x52 */
 			micom@29 {
 				compatible = "lg,netcast-micom";
