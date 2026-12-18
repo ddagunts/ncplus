@@ -93,19 +93,38 @@ static void clocks_wait(void)
 static void sgx_identify(struct mt5398_sgx *s, const char *when)
 {
 	u32 mid = rd(s, MASTER_CORE_ID), mrev = rd(s, MASTER_CORE_REVISION);
-	u32 id = rd(s, BANK_CORE0 + CR_CORE_ID), rev = rd(s, BANK_CORE0 + CR_CORE_REVISION);
-	bool known = (id >> 16) == SGX544_ID;
+	u32 mreset = rd(s, MASTER_SOFT_RESET);
+	u32 id, rev;
+	bool known;
+	int n;
 
-	scnprintf(s->report, sizeof(s->report),
-		  "%s\n"
-		  "ckgen d3d4 %08x d3d8 %08x\n"
-		  "master core_id %08x rev %08x soft_reset %08x\n"
+	n = scnprintf(s->report, sizeof(s->report),
+		      "%s\n"
+		      "ckgen d3d4 %08x d3d8 %08x\n"
+		      "master core_id %08x rev %08x soft_reset %08x\n",
+		      when, readl(s->ckgen + CKGEN_A), readl(s->ckgen + CKGEN_B),
+		      mid, mrev, mreset);
+
+	/*
+	 * Held in reset (nckexec parks it at 0x1ff before the jump, and "park" does the
+	 * same), a core-bank read is an imprecise external abort, and afterwards even the
+	 * master bank aborts until the next reset (FINDINGS.md "RAM corruption").
+	 */
+	if (mreset & MASTER_SOFT_RESET_ALL) {
+		scnprintf(s->report + n, sizeof(s->report) - n,
+			  "core0 not read: held in reset (\"reset\" releases it)\n");
+		dev_info(s->dev, "%s", s->report);
+		return;
+	}
+
+	id = rd(s, BANK_CORE0 + CR_CORE_ID);
+	rev = rd(s, BANK_CORE0 + CR_CORE_REVISION);
+	known = (id >> 16) == SGX544_ID;
+	scnprintf(s->report + n, sizeof(s->report) - n,
 		  "core0 core_id %08x (id %04x config %04x: multi %u cores-field %u slc %u) rev %08x (%u.%u.%u)\n"
 		  "core0 clkgatectl %08x clkgatestatus %08x soft_reset %08x\n"
 		  "core0 event_status %08x event_host_enable %08x bif_ctrl %08x\n"
 		  "verdict: %s\n",
-		  when, readl(s->ckgen + CKGEN_A), readl(s->ckgen + CKGEN_B),
-		  mid, mrev, rd(s, MASTER_SOFT_RESET),
 		  id, id >> 16, id & 0xffff, id & 1, (id >> 8) & 0xf, (id >> 12) & 0xf,
 		  rev, (rev >> 16) & 0xff, (rev >> 8) & 0xff, rev & 0xff,
 		  rd(s, BANK_CORE0 + CR_CLKGATECTL), rd(s, BANK_CORE0 + CR_CLKGATESTATUS),
