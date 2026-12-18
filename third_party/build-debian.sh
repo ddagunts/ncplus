@@ -52,6 +52,9 @@ PKGS=(
 	openssh-server
 	iproute2 iputils-ping netbase ca-certificates
 	procps less nano vim e2fsprogs busybox
+	# systemd's default sysctls (a Recommends since trixie): symlink/hardlink protection,
+	# unprivileged ping (ping_group_range), loose rp_filter, sysrq
+	linux-sysctl-defaults
 	# the display tests on the mt5398_osd KMS driver (netcast-gfxtest.service)
 	libdrm-tests weston seatd fonts-dejavu-core
 	# Xfce desktop (no Recommends: mmdebstrap's default, so the useful ones are listed)
@@ -67,7 +70,12 @@ PKGS=(
 	# TV speakers (kernel: mt5398-mixsnd, 48 kHz stereo only): PipeWire with its Pulse and
 	# ALSA front ends, so Firefox, VLC and plain ALSA programs all reach the card
 	pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils
+	# Bluetooth headphones and speakers in PipeWire (A2DP and HFP: SBC, aptX, LDAC, LC3, Opus)
+	libspa-0.2-bluetooth
 	xfce4-pulseaudio-plugin pavucontrol
+	# realtime priority for PipeWire's audio threads (RR 20, daemons at nice -11), granted
+	# per thread with a watchdog; the pipewire group's rlimits would give it to all of tv
+	rtkit
 	# Video: GStreamer with the hardware H.264 decoder (v4l2codecs in plugins-bad, on
 	# mt5398-vdec) and the video plane (v4l2sink in plugins-good, on mt5398-vplane, through
 	# our netcastsink plugin, see below); libav for what the hardware doesn't decode
@@ -79,7 +87,9 @@ PKGS=(
 	# that marks its desktop icons trusted, and gio (libglib2.0-bin) writes it
 	python3-gi gir1.2-gtk-3.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gvfs libglib2.0-bin
 	# Bluetooth keyboards: the kernel's modules (bluetooth, btusb, hidp, uhid) go to
-	# /usr/lib/modules from build-mainline.sh's out/modules; blueman = pairing from the panel
+	# /usr/lib/modules from build-mainline.sh's out/modules; blueman = pairing from the panel.
+	# blueman-mechanism is disabled below: D-Bus starts it on first use, instead of 45 s of
+	# Python imports holding up graphical.target at every boot
 	bluez blueman
 	# Wi-Fi (carl9170: firmware in the kernel; rtw88 RTL8822BU and brcmfmac, the built-in
 	# BCM43236: modules + firmware from build-mainline.sh's out/firmware): netcast-wifi@.service, iw for debugging
@@ -157,7 +167,9 @@ mmdebstrap --mode=unshare --variant=minbase --architectures=armhf,armel \
 	--customize-hook='chroot "$1" systemctl mask systemd-firstboot.service systemd-pstore.service' \
 	--customize-hook='chroot "$1" systemctl disable wpa_supplicant.service' \
 	--customize-hook='chroot "$1" systemctl disable rpcbind.service rpcbind.socket nfs-blkmap.service' \
+	--customize-hook='chroot "$1" systemctl disable blueman-mechanism.service' \
 	--customize-hook='rm -rf "$1"/var/cache/apt/*.bin "$1"/var/lib/apt/lists/*_Packages' \
+	--customize-hook='chroot "$1" ldconfig && chroot "$1" /usr/lib/systemd/systemd-update-done' \
 	"$SUITE" "$TAR" "$MIRROR"
 
 rm -f "$IMG"

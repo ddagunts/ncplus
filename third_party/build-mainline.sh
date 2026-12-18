@@ -73,6 +73,37 @@ fwget rtw88/rtw8822b_fw.bin a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9
 	"https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtw88/rtw8822b_fw.bin?h=$LINUX_FW_TAG"
 fwget LICENCE.rtlwifi_firmware.txt a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e \
 	"https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENCE.rtlwifi_firmware.txt?h=$LINUX_FW_TAG"
+# btusb + btrtl: Realtek Bluetooth USB dongles (RTL8723B/D, RTL8761A/B/BU/CU, RTL8821A/C,
+# RTL8822B/CU, RTL8851BU, RTL8852A/B/BT/CU) load a patch and a config from rtl_bt/.
+# Same licence as rtw88 (WHENCE). Broadcom dongles' .hcd patches aren't in linux-firmware:
+# btbcm runs them on their ROM firmware.
+mkdir -p "$FW/rtl_bt"
+while read -r sum f; do
+	fwget "rtl_bt/$f" "$sum" \
+		"https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtl_bt/$f?h=$LINUX_FW_TAG"
+done <<'RTLBT'
+c9c8a9f6ebd90b7449a7e4d38ee39952dc7cc47d6c1d054e42cfbb5e4d818853 rtl8723b_fw.bin
+6b70723b2db9b658cd9535fe36f1494b4494699e1ad07920c9356f8bd90d9263 rtl8723d_fw.bin
+581e5e81f5b51a29f475f8a276be95ad3210b3e3065987541c508e7f7a83a462 rtl8761a_fw.bin
+6ddeb15f23588053e00cb08d25588bd7cf98d60fa93d9478efcef4ae8064a7ac rtl8761b_config.bin
+4c50dac2714bad1a75944d1b770304fa3fbf84cd898942489c7eb2ef497ad53b rtl8761b_fw.bin
+6c28a3f07c6a30ed208c4b64862a23f02b7d93543ea980edd24df16bab45095f rtl8761bu_config.bin
+1d7a9597349ad89344fa16c1913d3e39e9a12e966e417ca16871bc79bbe59edb rtl8761bu_fw.bin
+3142c2732470e4edcdb68edf58cc505b581e38d56b3ec09c64eddcb1d5099507 rtl8761cu_config.bin
+525bfa5ab9a3ed74b788f9ac494467c522a436c1bc5290ebcb05c7f920533c09 rtl8761cu_fw.bin
+3ed5077f8f02ff2b06be257691dc72061efac976cd2dc174057833624c820b9d rtl8821a_fw.bin
+292717b0610ce920f66b734c299d349ea59a4c4400044078d8fc65625f17e382 rtl8821c_config.bin
+dfe7ef772d078ec09490c02190a32fcd40b3eaf3b040049d8930eb80e6d5743c rtl8821c_fw.bin
+ea082136d5285655372e3805cd50d961bd7d42085c6fc1058a115a7e844df9c1 rtl8822b_config.bin
+eecef2c3b2ff03c3a41292a93a25eca6f4ec38eb4a7491a3651b530be89a04fc rtl8822b_fw.bin
+bb8b1221b62749baebfa3e60271d6d90b1db5e3a480e3255be82c9fb58fe9577 rtl8822cu_fw.bin
+7fcf88c00b2548a5ff157102a35722db5e4be655dab1ce8d9bddb6df85f88f24 rtl8851bu_fw.bin
+56be2eb99d36109bb5e01eee171573b6f3dd041238c01cd97ce4f01df8dbf09e rtl8852au_fw.bin
+6da50290db014bab23840b24a12c5cad97db5748ef41c14d0396385af5346c08 rtl8852btu_fw.bin
+2204ec6ca5eb2c9c69f6ecdae2c8a2cdfe67c631dcb73d0d7db14532d085b4ae rtl8852bu_fw.bin
+9b8b27741a914c1cecc1ab9837194236890522101a57ba1898eb55f8d538dae0 rtl8852cu_fw.bin
+d1314df53b8f4282f9db57a727ba77c180bc6fd05bf2c306e960326a4ef48660 rtl8852cu_fw_v2.bin
+RTLBT
 # brcmfmac BCM43236 (the TV's own 043e:3005 module): Broadcom's redistributable licence.
 mkdir -p "$FW/brcm"
 fwget brcm/brcmfmac43236b.bin 2138a2edca76a1f808250fd89381b30529938e04b2a9befa138afda71a9c96e4 \
@@ -156,6 +187,7 @@ rm -f "$OUT"/modules/lib/modules/*/build
 # their firmware: out/firmware/ -> the image's /usr/lib/firmware (build-debian.sh)
 rm -rf "$OUT/firmware" && mkdir -p "$OUT/firmware/rtw88" "$OUT/firmware/brcm"
 cp "$FW/rtw88/rtw8822b_fw.bin" "$OUT/firmware/rtw88/"
+cp -r "$FW/rtl_bt" "$OUT/firmware/"
 cp "$FW/LICENCE.rtlwifi_firmware.txt" "$OUT/firmware/"
 cp "$FW/brcm/brcmfmac43236b.bin" "$OUT/firmware/brcm/"
 cp "$FW/LICENCE.broadcom_bcm43xx" "$OUT/firmware/"

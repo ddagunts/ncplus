@@ -648,7 +648,7 @@ GCC 4.5.1, i686 host binaries). The source is from 2013. The TV's kernel was bui
 - **Backlight under mainline (written 2026-11-24. The one blank attempt on the TV, at 1267 s, failed with ENXIO.
   Most likely cause, found 2026-11-25: our SIF driver muxed the wrong pads, see above. After the fix off and on work, seen on the panel, 2026-11-25):**
   `lg-micom-bl` (child of `lg-micom`, I2C client 0x29 = LG's 8-bit 0x52 on SIF bus 2) sends `{0x37,0,0}` off / `{0x36,0,0}` on, waits 10 ms and reads the
-  1-byte answer, which is only logged. It is `/sys/class/backlight/micom` (max 1, so `bl_power` 4 = off). The
+  1-byte answer, which is only logged. It is `/sys/class/backlight/micom` (`bl_power` 4 = off; brightness 1-100 since 2026-12-18, see "Backlight brightness"). The
   mt5398_osd CRTC disable/enable switches it, so DPMS off darkens the panel. Debian's Xorg now sets DPMS
   off after 20 idle minutes (`xset dpms force off` does it at once). On shutdown the driver turns the
   backlight back on.
@@ -883,6 +883,9 @@ WEB-DL (`untiles-skipped`/`direct` for nearly every frame: the plane scans out t
   6 MB of it CMA (the 176 MB of osd/vdec/default pools hold page cache), which atomic allocations can't use. With
   `vm.min_free_kbytes = 16384` (`/etc/sysctl.d/60-netcast-memory.conf`): no failure, 9.0 MB/s instead of 7.5, and a second
   15-minute film run had no freeze, no disconnect and no kernel message. One run: whether the PSM watchdog is gone is not known.
+  It isn't (2026-12-17, 16 MB reserve in place): "PSM's watchdog has fired!" at 8.1 h of a 10 h uptime. The firmware
+  dropped the link, wpa_supplicant reassociated (another BSSID of the same SSID) and DHCP was back 9 s later, with
+  no help. No page allocation failure in the log.
 - Left: about one dropped frame a minute and QoS jitter spikes of 0.1-0.8 s (cause not known); and the cadence: B2R on the
   60 Hz panel shows 23.976 fps as 2,3,2,3 refreshes (read from B2R +0x000 every 1 ms: 109 x 2, 108 x 3, a few 4-9). Fixed
   by 48/50 Hz film modes in mt5398-vplane (next section).
@@ -927,6 +930,60 @@ stops (not on a seek, which restarts at once) it goes back to 1080p60. `match_ra
 - Talladega Nights now plays: 24 fps, no drops. The first start after a boot took 28 s to the first frame (CmaFree was down to
   1.2 MB then: probably page cache in the CMA area being moved out, not verified); a second start took about 3 s.
 
+## Image gaps: missing Recommends, filesystems (2026-12-18)
+
+The image installs without Recommends. A check of every installed package's Recommends on the TV found two that matter:
+- `linux-sysctl-defaults` (systemd's `50-default.conf`, a Recommends of systemd since trixie): without it the TV ran
+  with `fs.protected_symlinks/hardlinks/regular/fifos` = 0 (no /tmp symlink or hardlink protection), rp_filter 0, and
+  `ping_group_range` "1 0", so `ping` failed for `tv` ("missing cap_net_raw"). Installed by hand on the TV
+  (hash checked against Debian's index): protections on, ping works. In the image from the next build.
+- `libspa-0.2-bluetooth` (PipeWire's Bluetooth audio): wasn't installed, so no Bluetooth headphones or speakers.
+  In the image from the next build (not tried: no Bluetooth audio device here).
+Not needed here: upower, Vulkan/VA-API/VDPAU drivers, light-locker, translations, `wireless-regdb` (built into the
+Image). The local hostname resolves without `libnss-myhostname` (netcast-hostname writes /etc/hosts).
+
+Filesystems: the kernel had FAT only, so exFAT sticks (the format of most sticks over 32 GB) and NTFS drives didn't
+mount. `CONFIG_EXFAT_FS`, `CONFIG_NTFS3_FS` and `CONFIG_FUSE_FS` are now modules. On the TV (modules insmodded into Image
+fa11e2ba, same vermagic): 64 MB exFAT and NTFS images made on the host, written with a UTF-8 file name, remounted,
+read back correct; `udisksctl mount` picks `exfat` and `ntfs3` (rw, iocharset=utf8). Untainted.
+
+ARP flux with two Wi-Fi interfaces: `/etc/sysctl.d/61-netcast-arp.conf` sets `arp_ignore` 1 and `arp_announce` 2.
+Tried at runtime with one interface (gateway still reachable); not tried with two.
+
+## Backlight brightness: scan PWM + latch pulse (2026-12-18, works under mainline)
+
+**Result:** the panel's dimming input is scan PWM channels 1 and 2 (0xf0034200, LG's "VBR" ports), and new values only
+take effect after a pulse of `+0x204` bit 10. `lg-micom-bl` does that: `/sys/class/backlight/micom`, max 100 =
+duty in percent, 0 = off through the MICOM, period and phase as LG left them. Tried on the TV (Image 6e18cc96, DTB
+13c3e318, user watching): 5 -> 25 -> 50 -> 75 -> 100 visibly brighter each step, 0 dark, back on at 50; registers read
+618750/618750 at 50 % (period 1237500). systemd-backlight saves and restores it.
+
+- LG applies its Backlight setting only on a video input (HDMI, tuner); on the home screen changing it does nothing.
+  On HDMI: Backlight 100 = ch1 high 519750 + low 965250 (period 1485000, 35 %), Backlight 0 = 59400 + 1178100
+  (period 1237500, 4.8 %), ch2 the same half a period later. The level stays when you go back to the home screen,
+  and LG restores it at its next boot, so it is what mainline starts with.
+- Writing those words with `devmem` changes nothing until `+0x204` bit 10 is pulsed: LG's `vDrvSetScanPWMSW` writes
+  the words and then calls `vDrvSetScanPWMLatchMode(0)`; `vDrvInitSCANPWM` sets it to 1. With 1 s (under LG) and
+  40 ms (under mainline) pulses the screen followed every change. Which edge loads isn't known.
+- The period depends on LG's level (1237500 pixel clocks at Backlight 0 = half a 1080p60 frame, 1485000 at 100). The
+  driver keeps whatever period it found. When mt5398-vplane switches the panel to 48 or 50 Hz for a film, the PWM is
+  no longer a whole fraction of the frame (no visible effect looked for yet).
+- LG's path: `DDI_PWM_SetVBRPortA/B` ("VBR_A/VBR_B PWM", RELEASE) -> `DDI_CMNIO_PWM_*` -> libmtal `MTPWM_*` ->
+  `/dev/mtal`. In `dtv_driver_adpt.ko`: `_PmxSetCmdBacklt` -> `vDrvSetScanPWM(ch 1-6, start, high, low)`, times in
+  pixel clocks (HTotal x VTotal / 1000 per permille). The plain-PWM path (`BACKLT_SetDimming` -> `vDrvSetPWM`,
+  `MTPWM_SetFrequency` = ioctl 0x40100c07) isn't used by this panel: those channels stay disabled (`0xffe08000`).
+- Scan PWM, 0xf0034000: ch1 start/high/low `+0x208/20c/210`, ch2 `+0x214/218/21c` (25-bit fields), `+0x220` control
+  (ch1 force high 0x800 / low 0x1000, ch2 0x8000000 / 0x10000000, polarity 0x200 / 0x2000000), `+0x260` on/off
+  (ch1 bit 27, ch2 bit 28), `+0x204` bit 10 latch.
+- Plain PWM, 0xf0029100 + 0x10 per channel (0-2): `+0` period [31:20], duty [15:4], enable bit 0; `+4` prescaler [19:0].
+- `BSP_PinSet(id, func)`: id bits 4:0 shift, 8:5 index into the mux table (`.rodata+0x4214`: 0, 0xf000d600, d604,
+  d608, d60c, d610, d614, 0xf00280b4, b8, bc), 15:12 field mask. PWM0 = d600[11:10] func 2, PWM1 = [13:12] func 2
+  (or [23:22] func 1), PWM2 = [15:14] func 2. As found: 0, 3, 3 (PWM1 and PWM2 pins in function 3, the scan PWM).
+- Soft reboot from Debian into LG's system: LG's Wi-Fi doesn't come back (our firmware keeps running in the module,
+  043e:0bdc, which LG's driver doesn't know; see "Built-in Wi-Fi on brcmfmac"). A cold boot brings it back.
+- LG's BusyBox 1.18 shell does signed 32-bit arithmetic: `$((0xf0029100))` overflows, so build devmem addresses as
+  strings (`printf "%s%03x" 0xf0034 $off`).
+
 ## Mainline Bluetooth keyboards (2026-11-24, pairs on the TV, link keeps dropping)
 
 First boot (2026-11-24, read over SSH): an Actions dongle (10d7:b012, full speed, no firmware needed)
@@ -953,21 +1010,30 @@ new kernel on a TV that passes `ncpreflight`.
 - Not working at all: the tuner, the HDMI inputs, interlaced video, hardware decoding of anything but H.264.
 - GPU: no desktop integration (X11, Wayland, GBM, Mesa), so no GPU windows and no WebGL. On screen means full screen.
   An accelerated desktop has to scan GPU memory out directly (readback is 14 MB/s). powervr_sgx can't drive the
-  SGX544 (USSE2). Make `mt5398_sgx`'s `id` check `MASTER_SOFT_RESET` before reading core registers. Open questions
-  in docs/sgx544.md.
+  SGX544 (USSE2). Open questions in docs/sgx544.md. `mt5398_sgx` (`id`, `park`) now skips the core bank while
+  `MASTER_SOFT_RESET` holds a reset. Booted 2026-12-18 (Image fa11e2ba): with the GPU held at 0x1ff, `id` and `park`
+  report "core0 not read" and the master bank stays readable; `reset` then reads core 0 (SGX544 1.1.5) and `park` puts
+  it back. No abort, untainted.
 - Audio: why the DSP sends 0xf3/0xf7 after about a day (the driver now answers them). Maybe cap the top of the volume
-  range lower (about -15 dB). Music under a film: 114 sink xruns, film clock 0.97x. PipeWire has no rtkit.
+  range lower (about -15 dB). Music under a film: 114 sink xruns, film clock 0.97x: retest now that PipeWire runs
+  realtime (rtkit, 2026-12-17: `data-loop.0` SCHED_RR 20, daemons nice -11; installed by hand on the TV, in the image
+  from the next build).
 - Films from a share: about one dropped frame a minute and 0.1-0.8 s jitter spikes (cause not known). The 16 MB
-  `min_free_kbytes` fix rests on one 15-minute run. First film after a boot takes up to 28 s (CMA migration: not verified).
+  `min_free_kbytes` fix rests on one 15-minute run. The PSM watchdog still fires with it (once in 10 h, see below). First film after a boot takes up to 28 s (CMA migration: not verified).
 - Wi-Fi: why the firmware drops group-addressed frames (root cause behind `ncnetkeep`). linux-firmware's
-  5.90.188.22 is older than LG's 6.30.100.15. Two Wi-Fi interfaces on one subnet: ARP flux, no policy routing.
+  5.90.188.22 is older than LG's 6.30.100.15. Two Wi-Fi interfaces on one subnet: ARP flux (sysctls added 2026-12-18, untested with two), no policy routing.
 - musb: the restart of a NAK-timed-out bulk URB (draft `tools/musbtest/0002-musb-nak-restart.patch` not enough;
   resets and `Could not flush host TX1 fifo` unexplained). Send patch 0007 upstream (`tools/submit-musb-patch.sh`).
-- Bluetooth: the BLE keyboard reconnects every few seconds (set aside, it types fine). Firmware for Realtek and
-  Broadcom dongles.
+- Bluetooth: the BLE keyboard reconnects every few seconds (set aside, it types fine). Realtek dongles' rtl_bt
+  firmware is in the image since 2026-12-17 (21 files, 1.1 MB, no Realtek dongle tried yet). Broadcom dongles' .hcd
+  patches aren't in linux-firmware.
 - Power and display: LG's shutdown steps not done (eMMC power-off notification, HDMI switch, audio). Backlight is
-  on/off only. No hardware cursor. No OSD vsync interrupt (vblank is a 60 Hz hrtimer). `xrgb_mix` untested.
-- Boot: `blueman-mechanism` took 36 s on 2026-11-24, the last unit before graphical.target (not re-measured).
+  brightness 1-100 since 2026-12-18 (see "Backlight brightness"). No hardware cursor. No OSD vsync interrupt (vblank is a 60 Hz hrtimer). `xrgb_mix` untested.
+- Boot (2026-12-17, first boot of a new image: 2 min 17 s): `blueman-mechanism` 45 s, the last unit before
+  graphical.target, is now disabled (D-Bus starts it on first use, 3.8 s idle). `ldconfig.service` 28 s and the journal
+  catalog ran because the image's `/etc/.updated` was older than `/usr`: the build now runs them.
+  Next boot (2026-12-18, blueman disabled, no first-boot work): 1 min 20 s, graphical.target at 42.7 s of userspace
+  (was 1 min 56 s), last on its chain `udisks2` (12.6 s). The first boot of the next image is still to be measured.
 - Apps: Magic Remote pointer, ScummVM, a file browser.
 
 ## Project layout

@@ -64,7 +64,7 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | CPU | both cores |
 | Display | 1920x1080, KMS driver with tear-free page flips |
 | Sound | TV speakers, 48 kHz stereo, through ALSA and PipeWire |
-| USB | all four ports |
+| USB | all four ports. Drives with FAT, exFAT, NTFS or ext4 |
 | Network | USB Ethernet. The built-in Wi-Fi, and AR9170 and RTL8822BU USB Wi-Fi |
 | Bluetooth | with a USB dongle. An LE keyboard works |
 | GPU | OpenGL ES 2, off-screen and full screen. The desktop is drawn by the CPU |
@@ -73,7 +73,7 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | Video | H.264 decoded by the TV's hardware and shown full screen on its video plane, with no copy in between: Parole plays files that way, with sound. Smooth up to 1080p at 60 fps; 1080p films at 23.976/24 fps switch the panel to 48 Hz and 25/50 fps to 50 Hz, so every frame stays up equally long. Other codecs on the CPU |
 | Network shares | SMB 2.1/3 and NFS (v3, v4) clients |
 | Containers | podman and podman-compose, as root or as `tv` (rootless: pasta networking, overlay storage). ARM 32-bit (linux/arm/v7) images only |
-| Backlight | on/off |
+| Backlight | brightness 1-100, and off |
 | LG remote | an ordinary input device (LG's own remotes only). Power shuts Debian down and puts the TV in standby. Three presses within 30 s force it off |
 | Reboot, watchdog | both restart LG's system, which then starts Linux again ([Autostart](#autostart)). The kernel log survives in RAM |
 
@@ -332,6 +332,13 @@ Switch the backlight directly, for example over SSH. The mouse won't wake this o
 ```sh
 echo 4 | sudo tee /sys/class/backlight/micom/bl_power    # off
 echo 0 | sudo tee /sys/class/backlight/micom/bl_power    # on
+```
+
+Set the brightness, from 1 (dimmest) to 100. Debian keeps it across reboots. Until you set one, it starts at
+the level LG's system was using (its Picture > Backlight setting):
+
+```sh
+echo 50 | sudo tee /sys/class/backlight/micom/brightness
 ```
 
 Show plain black with the backlight on (Enter closes it). The mouse pointer stays visible:
