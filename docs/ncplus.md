@@ -35,7 +35,7 @@ built separately (`build/package.sh` -> `dist/ncplus.zip`).
 | **Remote control** | HTTP API on the LAN for remote keys, ncplus apps, settings and screen on/off, with a Home Assistant integration on top | `ncapi` (bearer token, Settings > Remote API) + [`custom_components/netcast_plus`](../custom_components/netcast_plus/) |
 | **Video** | Hardware H.264/MPEG decode on the video plane, our UI composited on top | GStreamer 0.10 `playbin2` + MediaTek `mtkvideosink` |
 | **Userland** | Toolchain, Python, a shell environment | Buildroot (openlgtv buildroot-nc4) on LG's glibc, optional chroot image |
-| **Kernel** | Extra modules for the stock kernel (gamepads first) | Vanilla 3.0.13 built to the TV's vermagic (insmod pending a layout check) |
+| **Kernel** | Extra modules for the stock kernel (Xbox One/Series pads) | Built against LG's own 3.0.13 source from its GPL release |
 
 ### Apps
 
@@ -175,7 +175,7 @@ build/package.sh --release            #    ... as published: no chroot image or 
 Optional:
 
 ```sh
-third_party/build-deps.sh kmod        # vanilla 3.0.13 with the TV's vermagic + src/kmod modules
+third_party/build-deps.sh kmod        # LG's 3.0.13 kernel source + the src/kmod modules
 third_party/qt/fetch.sh && third_party/qt/build-host.sh && third_party/qt/build-target.sh   # Qt 6 (WIP)
 tools/pull-glibc.sh && build/build-image.sh   # chroot image with the full userland (needs LG's glibc
                                               # from your TV) -> usb/netcast/

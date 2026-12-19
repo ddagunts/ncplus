@@ -6,7 +6,8 @@
  *   ncrate release RATE  undo: release the force and put RATE (what "status" said before) back
  *
  * LG's software keeps a 50 Hz set at 50 Hz on HOME and puts it at 60 for its media player. The
- * mainline kernel keeps whatever rate it was started at (docs/sgx544.md), so fire.sh sets it here.
+ * mainline kernel keeps whatever rate it was started at (FINDINGS.md "Panel refresh rate"), so
+ * fire.sh sets it here.
  *
  * This is the call LG's own media player makes (UI_EMF_Play in RELEASE): API_VIDEO_SetFrameRate(1, 60)
  * -> VIDEO_SOC_SetFrameRate -> MTPMX_PANEL_ForceFrameRate -> MTAL ioctl 0x40040d29 (rate by value,
