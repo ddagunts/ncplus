@@ -56,14 +56,14 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | GPU | OpenGL ES 2, off-screen and full screen. The desktop is drawn by the CPU |
 | Desktop | Xfce on Xorg, Firefox ESR, VLC, compressed swap |
 | Media Center | a full-screen music and movie player for the remote, started at boot |
-| Video | H.264 decoded in hardware and shown on the video plane with no copy, smooth up to 1080p60. Films at 23.976/24 fps switch the panel to 48 Hz, 25/50 fps to 50 Hz. Parole plays files that way. Other codecs on the CPU |
+| Video | H.264 and MPEG-2 decoded in hardware and shown on the video plane with no copy, smooth up to 1080p60. Films at 23.976/24 fps switch the panel to 48 Hz, 25/50 fps to 50 Hz. Parole plays files that way. Other codecs on the CPU |
 | Network shares | SMB 2.1/3 and NFS (v3, v4) clients |
 | Containers | podman and podman-compose, as root or rootless as `tv`. ARM 32-bit (linux/arm/v7) images only |
 | Backlight | brightness 1-100, and off. Follows the room light (light sensor) |
 | LG remote | an ordinary input device (LG's own remotes only). Power shuts down to standby; three presses within 30 s force it off |
 | Reboot, watchdog | both restart LG's system, which then starts Linux again. The kernel log survives in RAM |
 
-Not working: the tuner, the HDMI inputs, interlaced video, hardware decoding of codecs other than H.264.
+Not working: the tuner, the HDMI inputs, interlaced video, hardware decoding of codecs other than H.264 and MPEG-2.
 
 ## Using it
 

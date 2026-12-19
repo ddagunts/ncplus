@@ -476,7 +476,7 @@ plays through it.
 
 ## Video
 
-`mt5398-vdec` decodes H.264 into tiled frames that `mt5398-vplane` scans out on the video plane (B2R) with no
+`mt5398-vdec` decodes H.264 and MPEG-2 into tiled frames that `mt5398-vplane` scans out on the video plane (B2R) with no
 copy; `netcastsink` and GStreamer's v4l2codecs (patched) drive them.
 
 ### Films at 48 and 50 Hz
@@ -492,6 +492,33 @@ after the stream stops it returns to 60 Hz. `match_rate=0` turns it off.
 - The panel is not locked to B2R (DDDS closed loop and PSC frame tracking off): at 23.976 fps the panel gains
   a refresh every ~17 s; 24 and 50 are exact to ~1 refresh in 100 s. Measured: 355 of 357 frames shown for
   exactly 2 refreshes, against 2,3,2,3 at 60 Hz.
+
+### MPEG-2
+
+Traced from LG's player with `ncvdec.ko`, which now also patches the VLD/MC/PP/MISC accessors that LG's MPV
+code uses (2026-12-19). The VLD parses the whole picture from the first slice start code; the CPU writes one
+word for the picture coding extension and the rest is fixed.
+
+- Per picture (`decode_mpeg2()`): VLD reset with VSYS `+0x84` = 1 (H.264: 2), FIFO = the OUTPUT buffer,
+  barrel shifter, matrices, then MC references (`+0x000/+0x004` forward, `+0x008/+0x00c` backward, luma >> 9,
+  chroma >> 8) and output (`+0x09c/+0x0a0`), the size, start with VLD `+0x08c` = `0x004000ff`. Done is VLD
+  `+0x0d4` bit 0 (clear with `0x100`), and it raises the decoder's interrupt.
+- VLD `+0x088`: picture_structure << 30, top_field_first << 26, frame_pred_frame_dct << 29, concealment
+  << 28, q_scale_type << 27, picture_coding_type << 21, intra_vlc << 20, intra_dc_precision << 18,
+  alternate_scan << 17, the four f_codes in the low 16 bits. Found with clips that each change one flag.
+- Matrices: VLD `+0x260` = `0x200 + 4i` (intra) or `0x240 + 4i` (non-intra), `+0x264` = four entries in
+  zigzag order, then VLD `+0x104 |= 0x100` and `|= 0x200`. A VLD reset goes back to the built-in ones.
+- LG also has the PP write a deblocked copy of I and P pictures for display (MC `+0x220..0x264`, `+0x700`,
+  PP `+0x030`); B pictures go without. The driver leaves it out: its output is the plain decode.
+- LG's search for the first slice (VLD `+0x26c` = `0x01010200`) finds the *next* start code. Our buffers
+  start with the slice, so the driver skips the search when the window already shows it (else the first MB
+  row was missing).
+- An interlaced sequence's 720 lines are 46 MB rows (736): the tiled buffers are 32-line multiples anyway.
+- Result: 720p clips with every coding-extension flag, custom matrices and interlaced (frame-picture) coding
+  decode with no errors, ±1-3 against ffmpeg (luma PSNR 72-78 dB; the hardware's IDCT is closest to ffmpeg's
+  `faani`; MPEG-2 doesn't fix the IDCT bit-exactly). 2.7 ms per picture. H.264 stays bit-exact after it.
+- Not done: field pictures (`picture_structure` 1/2, refused), MPEG-1. With GStreamer, the last picture
+  before a sequence header switching progressive/interlaced comes out wrong (renegotiation).
 
 ### Decoder memory
 
@@ -562,7 +589,7 @@ LG's `dtv_driver_adpt.ko`.
 Only ever boot a new kernel on a TV that passes `ncpreflight`.
 
 - Not working: the tuner (needs a driver for MediaTek's demodulator), the HDMI inputs, interlaced video,
-  hardware decoding of anything but H.264.
+  hardware decoding of anything but H.264 and MPEG-2, MPEG-2 field pictures.
 - GPU: no desktop integration (X11, Wayland, GBM, Mesa); an accelerated desktop would have to scan GPU memory
   out directly. Open questions in [docs/sgx544.md](docs/sgx544.md).
 - Audio: why the DSP sends 0xf3/0xf7 after about a day. Maybe cap the volume range lower (about -15 dB).

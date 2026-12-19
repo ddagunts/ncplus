@@ -41,6 +41,7 @@
 #include <linux/hrtimer.h>	/* ktime_get() */
 #include <linux/mutex.h>
 #include <linux/kthread.h>
+#include <linux/sched.h>
 #include <linux/err.h>
 #include <linux/atomic.h>
 #include <linux/smp.h>
@@ -329,6 +330,11 @@ static struct task_struct *watcher;
 
 static int ncv_watch(void *arg)
 {
+	/* LG's media threads run at real-time priority; a hung one starved a normal thread for
+	 * over a minute and the watchdog reset the TV. */
+	struct sched_param sp = { .sched_priority = MAX_RT_PRIO - 1 };
+
+	sched_setscheduler(current, SCHED_FIFO, &sp);
 	while (!kthread_should_stop()) {
 		if (patched) {
 			wdt_feed();

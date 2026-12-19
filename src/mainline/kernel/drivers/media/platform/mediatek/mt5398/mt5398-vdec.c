@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MediaTek MT5398 H.264 decoder (LG NetCast TVs): V4L2 stateless, frame-based, Annex B.
+ * MediaTek MT5398 H.264 and MPEG-2 decoder (LG NetCast TVs): V4L2 stateless, frame-based.
  *
  * The decoder has no firmware: the CPU programs every picture. The register meanings come
  * from tracing LG's stock driver while it played clips (src/kmod/ncvdec.c) and from the
@@ -12,6 +12,10 @@
  *   let the hardware parse ref_pic_list_modification() and pred_weight_table() itself (it
  *   applies the modifications to the lists given), read the rest of the header, program the
  *   picture, start, wait. The hardware finds and parses the picture's further slices itself.
+ *
+ * MPEG-2 (decode_mpeg2()) is simpler: the VLD finds the first slice start code itself and
+ * parses all slices; the CPU writes the picture coding extension as one word, the two
+ * references, the matrices and the size. Frame pictures only so far.
  *
  * Output: the hardware writes luma in 64x32 tiles and interleaved CbCr in 64x16 tiles,
  * row-major, height padded to 32 lines (V4L2_PIX_FMT_MT5398_TILED below, dma-contig). With
@@ -164,6 +168,38 @@ static const char *const reg_names[R_NUM] = {
 #define MC_768			0x768
 #define MC_980			0x980
 
+/*
+ * MPEG-2 (LG's MPV code, traced 2026-12-19): the VLD parses everything itself from the first
+ * slice start code on; the CPU only writes the picture coding extension as one word.
+ */
+#define VLD_M2_084		0x084
+#define VLD_M2_PIC		0x088	/* see m2_pic_word() */
+#define VLD_M2_SIZE		0x090	/* MB-aligned height << 16 | 0xff00 | 0x40000000 (MPEG-2) */
+#define VLD_M2_MB_ROWS		0x094
+#define VLD_M2_098		0x098
+#define VLD_M2_09C		0x09c
+#define VLD_M2_ST		0x0d4	/* bit 0 picture done (clear: 0x100), bit 3 start code found (0x800) */
+#define VLD_M2_0EC		0x0ec
+#define VLD_M2_QM		0x104	/* | 0x100: the loaded intra matrix, | 0x200: the non-intra one */
+#define VLD_M2_10C		0x10c
+#define VLD_M2_SC		0x26c	/* start code search: 0x01010200 */
+#define VLD_M2_270		0x270
+#define VLD_M2_SC_END		0x3f0
+#define TOP_M2_DIM		0x870	/* height << 16 | width */
+#define M2_QM_INTRA		0x200	/* VLD_SL_ADDR: + 4i, four zigzag-order entries per word */
+#define M2_QM_INTER		0x240
+#define M2_START		0x004000ff	/* to VLD_BARREL */
+
+#define MC_FWD_Y		0x000	/* >> 9 */
+#define MC_FWD_C		0x004	/* >> 8 */
+#define MC_BWD_Y		0x008
+#define MC_BWD_C		0x00c
+#define MC_01C			0x01c
+#define MC_020			0x020
+#define MC_OUT_Y		0x09c	/* >> 9: the picture, as decoded (references read it) */
+#define MC_OUT_C		0x0a0	/* >> 8 */
+#define MC_834			0x834
+
 #define PP_00C			0x00c
 
 #define VSYS_84			0x084
@@ -278,6 +314,7 @@ struct vdec_dev {
 	dma_addr_t work_dma;
 	u32 mid_saved;
 	bool mid_changed;
+	bool m2_busy;			/* an MPEG-2 picture is decoding: its done bit is VLD_M2_ST */
 	struct dentry *dbg;
 	/* trace ring */
 	spinlock_t tlock;
@@ -316,6 +353,11 @@ struct vdec_run {
 	struct v4l2_h264_reference b0[V4L2_H264_REF_LIST_LEN];
 	struct v4l2_h264_reference b1[V4L2_H264_REF_LIST_LEN];
 	unsigned int nref;
+	/* MPEG-2 */
+	const struct v4l2_ctrl_mpeg2_sequence *m2seq;
+	const struct v4l2_ctrl_mpeg2_picture *m2pic;
+	const struct v4l2_ctrl_mpeg2_quantisation *m2quant;
+	dma_addr_t fwd_luma, fwd_chroma, bwd_luma, bwd_chroma;
 };
 
 /* slice header fields read from the bitstream */
@@ -894,6 +936,13 @@ static irqreturn_t vdec_irq(int irq, void *priv)
 	struct vdec_dev *v = priv;
 
 	/* acknowledged here, the job polls irq_gen; counted in debugfs "stats" */
+	if (READ_ONCE(v->m2_busy) && (rd(v, R_VLD, VLD_M2_ST) & 1)) {
+		v->irqs++;
+		WRITE_ONCE(v->irq_gen, v->irq_gen + 1);
+		wr(v, R_VLD, VLD_M2_ST, 0x100);
+		wr(v, R_VLD, VLD_M2_ST, 0);
+		return IRQ_HANDLED;
+	}
 	if (!rd(v, R_AVLD, AVLD_IRQ_ST)) {
 		v->irqs_empty++;
 		return IRQ_NONE;
@@ -905,6 +954,162 @@ static irqreturn_t vdec_irq(int irq, void *priv)
 	wr(v, R_AVLD, AVLD_IRQ_CLR, 1);
 	wr(v, R_AVLD, AVLD_IRQ_CLR, 0);
 	return IRQ_HANDLED;
+}
+
+/* ---- MPEG-2 ---- */
+
+/* picture_coding_extension() in its bitstream order, the coding type and the f_codes */
+static u32 m2_pic_word(const struct v4l2_ctrl_mpeg2_picture *p)
+{
+	return (u32)(p->picture_structure & 3) << 30 |
+	       FLAG(p, V4L2_MPEG2_PIC_FLAG_TOP_FIELD_FIRST) << 26 |
+	       FLAG(p, V4L2_MPEG2_PIC_FLAG_FRAME_PRED_DCT) << 29 |
+	       FLAG(p, V4L2_MPEG2_PIC_FLAG_CONCEALMENT_MV) << 28 |
+	       FLAG(p, V4L2_MPEG2_PIC_FLAG_Q_SCALE_TYPE) << 27 |
+	       (u32)(p->picture_coding_type & 7) << 21 |
+	       FLAG(p, V4L2_MPEG2_PIC_FLAG_INTRA_VLC) << 20 |
+	       (u32)(p->intra_dc_precision & 3) << 18 |
+	       FLAG(p, V4L2_MPEG2_PIC_FLAG_ALT_SCAN) << 17 |
+	       (p->f_code[0][0] & 15u) << 12 | (p->f_code[0][1] & 15u) << 8 |
+	       (p->f_code[1][0] & 15u) << 4 | (p->f_code[1][1] & 15u);
+}
+
+static void m2_load_matrix(struct vdec_dev *v, u32 base, const u8 *m)
+{
+	int i;
+
+	for (i = 0; i < 16; i++) {
+		wr(v, R_VLD, VLD_SL_ADDR, base + 4 * i);
+		wr(v, R_VLD, VLD_SL_DATA, (u32)m[4 * i] << 24 | m[4 * i + 1] << 16 |
+		   m[4 * i + 2] << 8 | m[4 * i + 3]);
+	}
+}
+
+/*
+ * One picture, in LG's order. LG also has the PP write a deblocked copy of I and P pictures
+ * for display (MC +0x220..0x264, +0x700, PP +0x030); B pictures go without, and so does
+ * everything here: the output is the plain MPEG-2 decode, which references read anyway.
+ */
+static int decode_mpeg2(struct vdec_ctx *ctx, struct vdec_run *run)
+{
+	struct vdec_dev *v = ctx->v;
+	const struct v4l2_ctrl_mpeg2_quantisation *q = run->m2quant;
+	unsigned int gen, i;
+	u32 st, win;
+	u64 t;
+	int ret;
+
+	/* reset; VSYS +0x84 = 1 selects MPEG-2 (H.264: 2) */
+	wr(v, R_VLD, VLD_RESET, 0x101);
+	wr(v, R_CKGEN, 0, 4);
+	wr(v, R_VSYS, VSYS_C8, 0xfe);
+	wr(v, R_VSYS, VSYS_CC, 0x3f6a151d);
+	wr(v, R_VSYS, VSYS_84, 1);
+	wr(v, R_VLD, VLD_RESET, 0);
+	wr(v, R_VLD, VLD_M2_09C, 0x00030307);
+	wr(v, R_VLD, VLD_M2_0EC, 0x10000000);
+	wr(v, R_VLD, VLD_M2_084, 0xfffff800);
+
+	/* the bitstream: FIFO = the OUTPUT buffer */
+	wr(v, R_VLD, VLD_FIFO_START, run->fifo >> 6);
+	wr(v, R_VLD, VLD_FIFO_END, run->fifo_end >> 6);
+	wr(v, R_VLD, VLD_WPTR, run->wptr);
+	wr(v, R_VLD, VLD_RPTR, run->fifo);
+	wr(v, R_VLD, VLD_BARREL, 0x100000);
+	ret = readl_poll_timeout_atomic(v->reg[R_VLD] + VLD_BARREL_RDY, st, st & 1, 0, 2000);
+	if (ret) {
+		dev_err(v->dev, "MPEG-2: barrel shifter not ready (0e8 %08x)\n", st);
+		return -EIO;
+	}
+	wr(v, R_VLD, VLD_BARREL, 0x800000);
+
+	/* the matrices the picture uses (the control holds the defaults when none is loaded) */
+	if (q && q->intra_quantiser_matrix[0]) {
+		m2_load_matrix(v, M2_QM_INTRA, q->intra_quantiser_matrix);
+		m2_load_matrix(v, M2_QM_INTER, q->non_intra_quantiser_matrix);
+		wr(v, R_VLD, VLD_M2_QM, rd(v, R_VLD, VLD_M2_QM) | 0x100);
+		wr(v, R_VLD, VLD_M2_QM, rd(v, R_VLD, VLD_M2_QM) | 0x200);
+	}
+
+	/*
+	 * The first slice: the shifter's window (+0 peeks) must start at its start code. LG's
+	 * buffer has the picture header first and the hardware search finds the slice; ours
+	 * starts with the slice, already in the window, and the search would skip to the next.
+	 */
+	win = rdt(v, R_VLD, 0);
+	ret = 0;
+	st = 0;
+	if ((win >> 8) != 1 || !(win & 0xff) || (win & 0xff) > 0xaf) {
+		wr(v, R_VLD, VLD_M2_SC_END, run->wptr);
+		wr(v, R_VLD, VLD_M2_SC, 0x01010200);
+		ret = readl_poll_timeout_atomic(v->reg[R_VLD] + VLD_M2_ST, st, st & 8, 0, 20000);
+		wr(v, R_VLD, VLD_M2_ST, 0x800);
+		wr(v, R_VLD, VLD_M2_ST, 0);
+		wr(v, R_VLD, VLD_M2_SC, 0);
+		win = rdt(v, R_VLD, 0);
+	}
+	if (ret || (win >> 8) != 1 || !(win & 0xff) || (win & 0xff) > 0xaf) {
+		dev_err(v->dev, "MPEG-2: no slice start code (0d4 %08x, window %08x)\n", st, win);
+		return -EINVAL;
+	}
+
+	/* references, output */
+	wr(v, R_MC, MC_FWD_Y, run->fwd_luma >> 9);
+	wr(v, R_MC, MC_FWD_C, run->fwd_chroma >> 8);
+	wr(v, R_MC, MC_BWD_Y, run->bwd_luma >> 9);
+	wr(v, R_MC, MC_BWD_C, run->bwd_chroma >> 8);
+	wr(v, R_MC, MC_OUT_Y, run->luma >> 9);
+	wr(v, R_MC, MC_OUT_C, run->chroma >> 8);
+	wr(v, R_MC, MC_024, 4);
+	wr(v, R_MC, MC_090, 2);
+	wr(v, R_MC, MC_768, 2);
+	wr(v, R_MC, MC_01C, 0);
+	wr(v, R_MC, MC_020, 0);
+
+	/* the picture */
+	wr(v, R_VLD, VLD_M2_PIC, m2_pic_word(run->m2pic));
+	wr(v, R_VLD, VLD_M2_SIZE, 0x40000000 | run->height << 16 | 0xff00);
+	wr(v, R_MC, MC_980, run->stride_mbs);
+	wr(v, R_MC, MC_WIDTH, run->width);
+	wr(v, R_MC, MC_HEIGHT, run->height);
+	wr(v, R_VLD, VLD_M2_MB_ROWS, run->mbh);
+	wr(v, R_VLD, TOP_M2_DIM, run->height << 16 | run->width);
+	wr(v, R_MC, MC_220, 0);		/* no PP output (H.264 leaves it on) */
+	wr(v, R_VLD, VLD_M2_10C, 0x30);
+	wr(v, R_VLD, VLD_M2_270, 0x40320);
+	rmw(v, R_MC, MC_5E4, 0, 0x1000);
+	wr(v, R_VLD, VLD_M2_098, 0x3ff);
+	rmw(v, R_MC, MC_834, 0, 1);
+
+	gen = READ_ONCE(v->irq_gen);
+	WRITE_ONCE(v->m2_busy, true);
+	t = ktime_get_ns();
+	wr(v, R_VLD, VLD_BARREL, M2_START);
+	for (i = 0; i < 5000; i++) {
+		st = rd(v, R_VLD, VLD_M2_ST);
+		if ((st & 1) || READ_ONCE(v->irq_gen) != gen)
+			break;
+		usleep_range(80, 120);
+	}
+	WRITE_ONCE(v->m2_busy, false);
+	t = ktime_get_ns() - t;
+	tr(v, 'R', R_VLD, VLD_M2_ST, st);
+	if (st & 1) {
+		wr(v, R_VLD, VLD_M2_ST, 0x100);
+		wr(v, R_VLD, VLD_M2_ST, 0);
+	}
+	rdt(v, R_VLD, VLD_M2_0EC);
+	rdt(v, R_VLD, 0x114);
+	if (i == 5000) {
+		dev_err(v->dev, "MPEG-2: decode timeout (0d4 %08x 0ec %08x 114 %08x)\n",
+			st, rd(v, R_VLD, VLD_M2_0EC), rd(v, R_VLD, 0x114));
+		hw_reset(v);	/* leaves the VLD quiet for the next job */
+		return -ETIMEDOUT;
+	}
+	v->decodes++;
+	v->hw_ns += t;
+	v->hw_max_ns = max(v->hw_max_ns, t);
+	return 0;
 }
 
 /* ---- buffers ---- */
@@ -1043,28 +1248,116 @@ static int prepare_run(struct vdec_ctx *ctx, struct vdec_run *run)
 	return 0;
 }
 
+static bool is_mpeg2(struct vdec_ctx *ctx)
+{
+	return ctx->coded_fmt.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_MPEG2_SLICE;
+}
+
+/* a CAPTURE buffer's picture, as the decoder addresses it */
+static void buf_addrs(struct vdec_ctx *ctx, struct vb2_buffer *vb, dma_addr_t *luma,
+		      dma_addr_t *chroma)
+{
+	struct v4l2_pix_format_mplane *f = &ctx->decoded_fmt.fmt.pix_mp;
+	struct vdec_aux *aux = &ctx->aux[vb->index];
+
+	if (native_fmt(ctx)) {
+		*luma = vb2_dma_contig_plane_dma_addr(vb, 0);
+		*chroma = *luma + tiled_luma_size(f->width, f->height);
+	} else {
+		*luma = aux->tiled_dma;
+		*chroma = *luma + aux->chroma_off;
+	}
+}
+
+static int m2_prepare(struct vdec_ctx *ctx, struct vdec_run *run)
+{
+	struct vdec_dev *v = ctx->v;
+	struct vb2_queue *cap_q = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	const struct v4l2_ctrl_mpeg2_sequence *seq = run->m2seq;
+	const struct v4l2_ctrl_mpeg2_picture *pic = run->m2pic;
+	struct vb2_buffer *fwd = NULL, *bwd = NULL;
+	u8 *src = vb2_plane_vaddr(&run->src->vb2_buf, 0);
+	u32 len;
+
+	if (pic->picture_structure != V4L2_MPEG2_PIC_FRAME) {
+		dev_err_ratelimited(v->dev, "MPEG-2 field pictures are not supported yet\n");
+		return -EINVAL;
+	}
+	/* an interlaced sequence's pictures are whole field-MB pairs high */
+	run->mbw = DIV_ROUND_UP(seq->horizontal_size, 16);
+	run->mbh = seq->flags & V4L2_MPEG2_SEQ_FLAG_PROGRESSIVE ?
+		   DIV_ROUND_UP(seq->vertical_size, 16) : 2 * DIV_ROUND_UP(seq->vertical_size, 32);
+	run->width = run->mbw * 16;
+	run->height = run->mbh * 16;
+	/* the tiled pictures hold 32-line multiples: room for 720 lines coded as 736 */
+	if (!run->mbw || !run->mbh || run->width > ctx->decoded_fmt.fmt.pix_mp.width ||
+	    run->height > ALIGN(ctx->decoded_fmt.fmt.pix_mp.height, 32)) {
+		dev_err(v->dev, "stream %ux%u, CAPTURE format %ux%u\n", run->width, run->height,
+			ctx->decoded_fmt.fmt.pix_mp.width, ctx->decoded_fmt.fmt.pix_mp.height);
+		return -EINVAL;
+	}
+
+	run->fifo = vb2_dma_contig_plane_dma_addr(&run->src->vb2_buf, 0);
+	run->fifo_size = ALIGN_DOWN(vb2_plane_size(&run->src->vb2_buf, 0), 64);
+	run->fifo_end = run->fifo + run->fifo_size;
+	len = vb2_get_plane_payload(&run->src->vb2_buf, 0);
+	run->wptr = min_t(dma_addr_t, ALIGN_DOWN(run->fifo + len + 16, 16) + 0x200, run->fifo_end - 64);
+	/* what the VLD reads past the slices: zeros, not an older picture's slices */
+	if (len < run->wptr - run->fifo) {
+		memset(src + len, 0, run->wptr - run->fifo - len);
+		wmb();
+	}
+
+	buf_addrs(ctx, &run->dst->vb2_buf, &run->luma, &run->chroma);
+	run->stride_mbs = tiled_stride(ctx->decoded_fmt.fmt.pix_mp.width) / 16;
+
+	if (pic->picture_coding_type != V4L2_MPEG2_PIC_CODING_TYPE_I)
+		fwd = vb2_find_buffer(cap_q, pic->forward_ref_ts);
+	if (pic->picture_coding_type == V4L2_MPEG2_PIC_CODING_TYPE_B)
+		bwd = vb2_find_buffer(cap_q, pic->backward_ref_ts);
+	else
+		bwd = fwd;
+	/* missing references: predict from the picture's own buffer (as H.264 does) */
+	run->fwd_luma = run->luma, run->fwd_chroma = run->chroma;
+	run->bwd_luma = run->luma, run->bwd_chroma = run->chroma;
+	if (fwd)
+		buf_addrs(ctx, fwd, &run->fwd_luma, &run->fwd_chroma);
+	if (bwd)
+		buf_addrs(ctx, bwd, &run->bwd_luma, &run->bwd_chroma);
+	return 0;
+}
+
 static int decode(struct vdec_ctx *ctx, struct vdec_run *run)
 {
 	struct vdec_dev *v = ctx->v;
 	struct vdec_aux *aux = &ctx->aux[run->dst->vb2_buf.index];
 	const u8 *src = vb2_plane_vaddr(&run->src->vb2_buf, 0);
-	u32 len = vb2_get_plane_payload(&run->src->vb2_buf, 0), off[1];
-	u8 hdr[1];
+	u32 len = vb2_get_plane_payload(&run->src->vb2_buf, 0), off[1] = {};
+	u8 hdr[1] = {};
 	int n, ret, err;
 
 	if (!src)
 		return -EFAULT;
-	ret = prepare_run(ctx, run);
-	if (ret)
-		return ret;
-	n = find_slices(ctx, src, len, off, hdr, ARRAY_SIZE(off));
-	if (debug)
-		dev_info(v->dev, "job: %u bytes, first slice at %u, NAL bytes %*ph, frame_num %u%s\n",
-			 len, n ? off[0] : 0, 8, src, run->dec->frame_num,
-			 run->dec->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC ? " IDR" : "");
-	if (!n) {
-		dev_err(v->dev, "no slice in the buffer (%u bytes)\n", len);
-		return -EINVAL;
+	if (is_mpeg2(ctx)) {
+		ret = m2_prepare(ctx, run);
+		if (ret)
+			return ret;
+		if (debug)
+			dev_info(v->dev, "job: MPEG-2 %u bytes %*ph, type %u, word %08x\n", len, 8, src,
+				 run->m2pic->picture_coding_type, m2_pic_word(run->m2pic));
+	} else {
+		ret = prepare_run(ctx, run);
+		if (ret)
+			return ret;
+		n = find_slices(ctx, src, len, off, hdr, ARRAY_SIZE(off));
+		if (debug)
+			dev_info(v->dev, "job: %u bytes, first slice at %u, NAL bytes %*ph, frame_num %u%s\n",
+				 len, n ? off[0] : 0, 8, src, run->dec->frame_num,
+				 run->dec->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC ? " IDR" : "");
+		if (!n) {
+			dev_err(v->dev, "no slice in the buffer (%u bytes)\n", len);
+			return -EINVAL;
+		}
 	}
 	if (aux->tiled && sync_before) {
 		u64 t = ktime_get_ns();
@@ -1078,7 +1371,10 @@ static int decode(struct vdec_ctx *ctx, struct vdec_run *run)
 	 * interrupt, AVLD+278 bit 31 for a 4-slice picture; trace 2026-11-26). Starting it again at
 	 * a later slice re-decodes over a finished picture and hangs it.
 	 */
-	err = decode_picture(ctx, run, off[0], hdr[0]);
+	if (is_mpeg2(ctx))
+		err = decode_mpeg2(ctx, run);
+	else
+		err = decode_picture(ctx, run, off[0], hdr[0]);
 	if (!err)
 		v->slices++;
 	if (aux->tiled && lazy_untile && READ_ONCE(aux->frame->scanout)) {
@@ -1126,10 +1422,16 @@ static void run_work(struct work_struct *work)
 		v4l2_ctrl_request_setup(req, &ctx->hdl);
 	v4l2_m2m_buf_copy_metadata(run.src, run.dst);
 
-	run.sps = find_ctrl(ctx, V4L2_CID_STATELESS_H264_SPS)->p_cur.p;
-	run.pps = find_ctrl(ctx, V4L2_CID_STATELESS_H264_PPS)->p_cur.p;
-	run.sm = find_ctrl(ctx, V4L2_CID_STATELESS_H264_SCALING_MATRIX)->p_cur.p;
-	run.dec = find_ctrl(ctx, V4L2_CID_STATELESS_H264_DECODE_PARAMS)->p_cur.p;
+	if (is_mpeg2(ctx)) {
+		run.m2seq = find_ctrl(ctx, V4L2_CID_STATELESS_MPEG2_SEQUENCE)->p_cur.p;
+		run.m2pic = find_ctrl(ctx, V4L2_CID_STATELESS_MPEG2_PICTURE)->p_cur.p;
+		run.m2quant = find_ctrl(ctx, V4L2_CID_STATELESS_MPEG2_QUANTISATION)->p_cur.p;
+	} else {
+		run.sps = find_ctrl(ctx, V4L2_CID_STATELESS_H264_SPS)->p_cur.p;
+		run.pps = find_ctrl(ctx, V4L2_CID_STATELESS_H264_PPS)->p_cur.p;
+		run.sm = find_ctrl(ctx, V4L2_CID_STATELESS_H264_SCALING_MATRIX)->p_cur.p;
+		run.dec = find_ctrl(ctx, V4L2_CID_STATELESS_H264_DECODE_PARAMS)->p_cur.p;
+	}
 
 	t0 = ktime_get_ns();
 	if (decode(ctx, &run)) {
@@ -1176,6 +1478,11 @@ static int vdec_try_ctrl(struct v4l2_ctrl *ctrl)
 	} else if (ctrl->id == V4L2_CID_STATELESS_H264_PPS) {
 		if (ctrl->p_new.p_h264_pps->num_slice_groups_minus1)
 			return -EINVAL;
+	} else if (ctrl->id == V4L2_CID_STATELESS_MPEG2_SEQUENCE) {
+		const struct v4l2_ctrl_mpeg2_sequence *s = ctrl->p_new.p_mpeg2_sequence;
+
+		if (s->chroma_format != 1 || s->horizontal_size > MAX_W || s->vertical_size > MAX_H)
+			return -EINVAL;
 	}
 	return 0;
 }
@@ -1189,6 +1496,9 @@ static const struct v4l2_ctrl_config vdec_ctrls[] = {
 	{ .id = V4L2_CID_STATELESS_H264_PPS, .ops = &vdec_ctrl_ops },
 	{ .id = V4L2_CID_STATELESS_H264_SCALING_MATRIX },
 	{ .id = V4L2_CID_STATELESS_H264_DECODE_PARAMS },
+	{ .id = V4L2_CID_STATELESS_MPEG2_SEQUENCE, .ops = &vdec_ctrl_ops },
+	{ .id = V4L2_CID_STATELESS_MPEG2_PICTURE },
+	{ .id = V4L2_CID_STATELESS_MPEG2_QUANTISATION },
 	{
 		.id = V4L2_CID_STATELESS_H264_DECODE_MODE,
 		.min = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED,
@@ -1241,7 +1551,8 @@ static void fill_coded(struct v4l2_pix_format_mplane *f)
 {
 	u32 min = max_t(u32, f->width * f->height * 3 / 4, SZ_512K);
 
-	f->pixelformat = V4L2_PIX_FMT_H264_SLICE;
+	if (f->pixelformat != V4L2_PIX_FMT_MPEG2_SLICE)
+		f->pixelformat = V4L2_PIX_FMT_H264_SLICE;
 	f->width = clamp(ALIGN(f->width, 16), 48u, (u32)MAX_W);
 	f->height = clamp(ALIGN(f->height, 16), 48u, (u32)MAX_H);
 	f->field = V4L2_FIELD_NONE;
@@ -1253,14 +1564,15 @@ static void fill_coded(struct v4l2_pix_format_mplane *f)
 static int vdec_querycap(struct file *file, void *priv, struct v4l2_capability *cap)
 {
 	strscpy(cap->driver, DRV_NAME, sizeof(cap->driver));
-	strscpy(cap->card, "MT5398 H.264 decoder", sizeof(cap->card));
+	strscpy(cap->card, "MT5398 video decoder", sizeof(cap->card));
 	strscpy(cap->bus_info, "platform:" DRV_NAME, sizeof(cap->bus_info));
 	return 0;
 }
 
 static int vdec_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
-	if (fs->index || fs->pixel_format != V4L2_PIX_FMT_H264_SLICE)
+	if (fs->index || (fs->pixel_format != V4L2_PIX_FMT_H264_SLICE &&
+			  fs->pixel_format != V4L2_PIX_FMT_MPEG2_SLICE))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise.min_width = 48;
@@ -1274,9 +1586,11 @@ static int vdec_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsi
 
 static int vdec_enum_fmt_out(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 {
-	if (f->index)
+	static const u32 fmts[] = { V4L2_PIX_FMT_H264_SLICE, V4L2_PIX_FMT_MPEG2_SLICE };
+
+	if (f->index >= ARRAY_SIZE(fmts))
 		return -EINVAL;
-	f->pixelformat = V4L2_PIX_FMT_H264_SLICE;
+	f->pixelformat = fmts[f->index];
 	return 0;
 }
 
@@ -1955,7 +2269,7 @@ static int vdec_probe(struct platform_device *pdev)
 	v->dbg = debugfs_create_dir(DRV_NAME, NULL);
 	debugfs_create_file("trace", 0600, v->dbg, v, &trace_fops);
 	debugfs_create_file("stats", 0600, v->dbg, v, &stats_fops);
-	dev_info(dev, "H.264 decoder on /dev/video%d, irq %d, work buffer %pad\n",
+	dev_info(dev, "H.264/MPEG-2 decoder on /dev/video%d, irq %d, work buffer %pad\n",
 		 v->vdev.num, v->irq, &v->work_dma);
 	return 0;
 
@@ -2015,5 +2329,5 @@ static struct platform_driver vdec_driver = {
 };
 module_platform_driver(vdec_driver);
 
-MODULE_DESCRIPTION("MediaTek MT5398 H.264 stateless decoder");
+MODULE_DESCRIPTION("MediaTek MT5398 H.264/MPEG-2 stateless decoder");
 MODULE_LICENSE("GPL");

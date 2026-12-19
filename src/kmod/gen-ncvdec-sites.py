@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """gen-ncvdec-sites.py <dtv_driver_adpt.ko> > ncvdec_sites.h
-List the load/store instructions ncvdec patches. The two ref-list writers build their register
-addresses arithmetically (0xf0000000 + block), so every store in them is listed and the module
+List the load/store instructions ncvdec patches. H.264 goes through _VDEC_IO_* and inline
+accesses, MPEG-2 (MPV) and the other codecs through the VLD/VLD_TOP/MC/MISC/PP accessors. The two
+ref-list writers build their register addresses arithmetically (0xf0000000 + block), so every store in them is listed and the module
 filters by address at run time in LG's MediaTek driver (function + offset +
 load/store; no code is copied). Literal pool words are never listed."""
 import struct, sys
@@ -9,9 +10,11 @@ import struct, sys
 STORES = """_VDEC_IO_Write32 _VDEC_VLDHWReset _VDEC_ResetVLD1 _VDEC_VLDInitBarrelShifter _VDEC_VLDSetVFifo
 _VDEC_SetVldWPtr _VDEC_SetSPSAVLD _VDEC_SetPPSAVLD _VDEC_SetSHDRAVLD1 _VDEC_SetSHDRAVLD2
 _VDEC_WriteScalingList _VDEC_AVCReordering _VDEC_PredWeightTable _VDEC_CkgenSel _VDEC_SysClkSel
-_VDEC_EnableCRC _VDEC_SetPRefPicListReg _VDEC_SetBRefPicListReg""".split()
+_VDEC_EnableCRC _VDEC_SetPRefPicListReg _VDEC_SetBRefPicListReg
+VLD_TOP_WRITE32 PP_WRITE32 MISC_WRITE32 VLD_WRITE32 MC_WRITE32""".split()
 LOADS = """_VDEC_IO_Read32 _VDEC_UeCodeNum _VDEC_SeCodeNum _VDEC_AVCReordering _VDEC_PredWeightTable
-_VDEC_GetRefAddr""".split()
+_VDEC_GetRefAddr
+VLD_TOP_READ32 PP_READ32 MISC_READ32 VLD_READ32 MC_READ32""".split()
 # The bitstream reader is a static function without a symbol behind this one: only the load
 # after "add r0, r0, #0x30000" (the shift-N-bits read at 0xf0030000 + 4*N).
 READER = "_VDEC_GetFRateFromSPS"
