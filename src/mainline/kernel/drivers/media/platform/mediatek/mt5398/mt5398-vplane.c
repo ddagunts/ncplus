@@ -48,6 +48,12 @@
  * While streaming, OSD plane 3 (the desktop, opaque) is switched off through mt5398_osd, so
  * the video fills the panel; hide_osd=0 keeps it on.
  *
+ * HDMI: the main path can take an HDMI input instead of B2R. Writing a port number (1 to the DT's
+ * mediatek,hdmi-ports) to the device's sysfs "hdmi" shows that input full screen (desktop off),
+ * 0 goes back to B2R; starting a stream goes back too. LG's system sets the receiver up at boot and
+ * it keeps running after the jump; the driver writes LG's state for the port and for the path
+ * (mt5398-vplane-path-hdmi.h, from LG showing a 1080p60 source): 1080p60 sources only.
+ *
  * Not done: 720p at 60 Hz, 720p films at 48/50 Hz, a window inside the desktop, interlaced sources, audio/video sync beyond "show the
  * latest frame at the next vsync".
  */
@@ -79,6 +85,7 @@
 #include "mt5398-vplane-path.h"
 #include "mt5398-vplane-path-1080p.h"
 #include "mt5398-vplane-path-rate.h"
+#include "mt5398-vplane-path-hdmi.h"
 
 #define DRV_NAME "mt5398-vplane"
 
@@ -311,8 +318,12 @@ MODULE_PARM_DESC(tile_unbound, "NV12: tile on an unbound high-priority workqueue
 		 "the CPU that queued the work [default off]");
 
 /* path register windows, in the DT's reg order after "b2r" */
-enum { W_CKGEN, W_PATH, W_POST, W_TIMING, W_MJC, W_NUM };
-static const char *const win_names[W_NUM] = { "ckgen", "path", "post", "timing", "mjc" };
+enum { W_CKGEN, W_PATH, W_POST, W_TIMING, W_MJC, W_NUM, W_HDMI = W_NUM, W_HDMI_PHY, W_ALL };
+static const char *const win_names[W_ALL] = { "ckgen", "path", "post", "timing", "mjc",
+					      "hdmi", "hdmi-phy" };	/* the last two optional */
+
+/* CKGEN: the main path's input clock, 1 for an HDMI input (0 for B2R; vplane_path_undo_live) */
+#define CKGEN_MAIN_SRC	0x3e0
 
 struct vplane_buf {
 	struct vb2_v4l2_buffer vb;
@@ -347,8 +358,10 @@ struct vplane {
 	struct delayed_work back_to_60;	/* after a film at another rate */
 
 	void __iomem *b2r;
-	struct { phys_addr_t phys; resource_size_t size; void __iomem *va; } win[W_NUM];
+	struct { phys_addr_t phys; resource_size_t size; void __iomem *va; } win[W_ALL];
 	const struct vp_mode *hw_mode;	/* what the path is set up for, or NULL (as LG left it) */
+	unsigned int hdmi_ports;	/* the DT's mediatek,hdmi-ports, 0 if HDMI can't be shown */
+	unsigned int hdmi;		/* the HDMI port shown (from 1), 0 for B2R; under lock */
 
 	struct vplane_scan scan[NSCAN];
 	struct workqueue_struct *wq;	/* tile_unbound */
@@ -395,8 +408,8 @@ static void __iomem *path_reg(struct vplane *vp, u32 phys)
 {
 	int i;
 
-	for (i = 0; i < W_NUM; i++)
-		if (phys >= vp->win[i].phys && phys + 4 <= vp->win[i].phys + vp->win[i].size)
+	for (i = 0; i < W_ALL; i++)
+		if (vp->win[i].va && phys >= vp->win[i].phys && phys + 4 <= vp->win[i].phys + vp->win[i].size)
 			return vp->win[i].va + (phys - vp->win[i].phys);
 	return NULL;
 }
@@ -406,6 +419,17 @@ static void path_set_bits(struct vplane *vp, u32 phys, u32 set, u32 clr)
 	void __iomem *r = path_reg(vp, phys);
 
 	writel((readl(r) & ~clr) | set, r);
+}
+
+/* the path's import triggers, which latch the sizes it measures of its input */
+static void fire_imports(struct vplane *vp)
+{
+	path_set_bits(vp, PDS_IMPORT, BIT(4), 0);
+	path_set_bits(vp, REGEN_IMPORT, BIT(25), 0);
+	path_set_bits(vp, DI_SETRES, BIT(27), 0);
+	path_set_bits(vp, SCALER_IMPORT, BIT(1), 0);
+	path_set_bits(vp, SCALER_IMPORT, 0, BIT(1));
+	path_set_bits(vp, PSC_SET_DATA, BIT(30), 0);
 }
 
 static void b2r_show(struct vplane *vp, dma_addr_t luma)
@@ -466,12 +490,7 @@ static void vplane_hw_setup(struct vplane *vp, const struct vp_mode *m, dma_addr
 		writel(m->rate[i][1], path_reg(vp, m->rate[i][0]));
 	msleep(50);
 
-	path_set_bits(vp, PDS_IMPORT, BIT(4), 0);
-	path_set_bits(vp, REGEN_IMPORT, BIT(25), 0);
-	path_set_bits(vp, DI_SETRES, BIT(27), 0);
-	path_set_bits(vp, SCALER_IMPORT, BIT(1), 0);
-	path_set_bits(vp, SCALER_IMPORT, 0, BIT(1));
-	path_set_bits(vp, PSC_SET_DATA, BIT(30), 0);
+	fire_imports(vp);
 
 	vp->hw_mode = m;
 	dev_info(vp->dev, "video path set up for %s (%u path words)\n", m->name, m->n_path);
@@ -809,6 +828,11 @@ static int vp_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	/* not the sync cancel: back_to_60 waits for vp->lock, held here; it finds us streaming */
 	cancel_delayed_work(&vp->back_to_60);
+	if (vp->hdmi) {
+		/* the stream takes the path back; vplane_hw_setup puts the input clock back */
+		vp->hdmi = 0;
+		vp->hw_mode = NULL;
+	}
 	/* the same size as for fmt: only the rate can change */
 	vp->mode = pick_mode(vp->fmt.width, vp->fmt.height, fract_mhz(&vp->tpf));
 	for (i = 0; i < NSCAN; i++)
@@ -877,6 +901,90 @@ static void back_to_60(struct work_struct *work)
 		vplane_hw_setup(vp, MODE_1080P, vp->scan[0].dma);
 	mutex_unlock(&vp->lock);
 }
+
+/* ---- HDMI ---- */
+
+/* Under lock, not streaming: show HDMI port @port (from 1) in place of B2R. Sleeps. */
+static void vplane_hdmi_show(struct vplane *vp, unsigned int port)
+{
+	const u32 (*w)[2] = vplane_hdmi_port[port - 1];
+	unsigned int i;
+
+	cancel_delayed_work(&vp->back_to_60);
+	if (hide_osd)
+		mt5398_osd_video_fullscreen(true);
+	for (i = 0; i < VPLANE_HDMI_PORT_WORDS; i++)
+		writel(w[i][1], path_reg(vp, w[i][0]));
+	writel(1, vp->win[W_CKGEN].va + CKGEN_MAIN_SRC);
+	/* as after a B2R mode change: the path measures its new input before the triggers */
+	msleep(100);
+	for (i = 0; i < ARRAY_SIZE(vplane_path_hdmi); i++)
+		writel(vplane_path_hdmi[i][1], path_reg(vp, vplane_path_hdmi[i][0]));
+	msleep(50);
+	fire_imports(vp);
+	vp->hw_mode = NULL;		/* set up for no B2R mode: the next stream sets the path up */
+	vp->hdmi = port;
+	dev_info(vp->dev, "showing HDMI %u\n", port);
+}
+
+/* Under lock, not streaming: back to B2R (black), the desktop on again. Sleeps. */
+static void vplane_hdmi_off(struct vplane *vp)
+{
+	u32 luma = mode_luma(MODE_1080P);
+
+	memset(vp->scan[0].va, 0x10, luma);
+	memset(vp->scan[0].va + luma, 0x80, luma / 2);
+	vplane_hw_setup(vp, MODE_1080P, vp->scan[0].dma);	/* puts the input clock back too */
+	vp->hdmi = 0;
+	mt5398_osd_video_fullscreen(false);
+	dev_info(vp->dev, "HDMI off\n");
+}
+
+static ssize_t hdmi_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct vplane *vp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(vp->hdmi));
+}
+
+static ssize_t hdmi_store(struct device *dev, struct device_attribute *attr, const char *buf,
+			  size_t count)
+{
+	struct vplane *vp = dev_get_drvdata(dev);
+	unsigned int port;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &port);
+	if (ret)
+		return ret;
+	if (port > vp->hdmi_ports)
+		return -EINVAL;
+	mutex_lock(&vp->lock);
+	if (vb2_is_streaming(&vp->queue))
+		ret = -EBUSY;
+	else if (port && port != vp->hdmi)
+		vplane_hdmi_show(vp, port);
+	else if (!port && vp->hdmi)
+		vplane_hdmi_off(vp);
+	mutex_unlock(&vp->lock);
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(hdmi);
+
+static ssize_t hdmi_ports_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct vplane *vp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", vp->hdmi_ports);
+}
+static DEVICE_ATTR_RO(hdmi_ports);
+
+static struct attribute *vplane_attrs[] = {
+	&dev_attr_hdmi.attr,
+	&dev_attr_hdmi_ports.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(vplane);
 
 static const struct vb2_ops vp_qops = {
 	.queue_setup = vp_queue_setup,
@@ -1204,6 +1312,34 @@ static int vplane_probe(struct platform_device *pdev)
 				return dev_err_probe(dev, -EINVAL, "%s rate word %08x outside the DT's regs\n",
 						     m->name, m->rate[i][0]);
 	}
+	/* HDMI: optional, its two windows and the port count from the DT */
+	for (i = W_NUM; i < W_ALL; i++) {
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, win_names[i]);
+		if (!res)
+			continue;
+		vp->win[i].phys = res->start;
+		vp->win[i].size = resource_size(res);
+		vp->win[i].va = devm_ioremap(dev, res->start, resource_size(res));
+		if (!vp->win[i].va)
+			return -ENOMEM;
+	}
+	if (!of_property_read_u32(dev->of_node, "mediatek,hdmi-ports", &vp->hdmi_ports)) {
+		unsigned int p;
+
+		if (vp->hdmi_ports > VPLANE_HDMI_PORTS) {
+			dev_warn(dev, "%u HDMI ports, only %u known\n", vp->hdmi_ports, VPLANE_HDMI_PORTS);
+			vp->hdmi_ports = VPLANE_HDMI_PORTS;
+		}
+		for (p = 0; p < vp->hdmi_ports; p++)
+			for (i = 0; i < VPLANE_HDMI_PORT_WORDS; i++)
+				if (!path_reg(vp, vplane_hdmi_port[p][i][0]))
+					vp->hdmi_ports = 0;
+		for (i = 0; i < ARRAY_SIZE(vplane_path_hdmi); i++)
+			if (!path_reg(vp, vplane_path_hdmi[i][0]))
+				vp->hdmi_ports = 0;
+		if (!vp->hdmi_ports)
+			dev_warn(dev, "HDMI words outside the DT's regs: no HDMI\n");
+	}
 	if (!path_reg(vp, PDS_IMPORT) || !path_reg(vp, REGEN_IMPORT) || !path_reg(vp, DI_SETRES) ||
 	    !path_reg(vp, SCALER_IMPORT) || !path_reg(vp, PSC_SET_DATA) ||
 	    vp->win[W_CKGEN].size < 0x398)
@@ -1313,6 +1449,7 @@ static struct platform_driver vplane_driver = {
 	.driver = {
 		.name = DRV_NAME,
 		.of_match_table = vplane_of_match,
+		.dev_groups = vplane_groups,
 	},
 	.probe = vplane_probe,
 	.remove = vplane_remove,

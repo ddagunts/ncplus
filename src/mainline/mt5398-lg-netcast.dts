@@ -462,8 +462,11 @@
 		video-plane@f0026000 {
 			compatible = "mediatek,mt5398-vplane";
 			reg = <0xf0026000 0x1000>, <0xf000d000 0x1000>, <0xf0022000 0x4000>,
-			      <0xf0027000 0x1000>, <0xf005e000 0x1000>, <0xf0036000 0x1000>;
-			reg-names = "b2r", "ckgen", "path", "post", "timing", "mjc";
+			      <0xf0027000 0x1000>, <0xf005e000 0x1000>, <0xf0036000 0x1000>,
+			      <0xf002c000 0x1000>, <0xf0062000 0x1000>;
+			reg-names = "b2r", "ckgen", "path", "post", "timing", "mjc",
+				    "hdmi", "hdmi-phy";	/* HDMI receiver and its PHY, as LG left them */
+			mediatek,hdmi-ports = <3>;	/* this model's HDMI inputs */
 			interrupt-parent = <&bim>;
 			interrupts = <0 21 4>;	/* B2R vsync */
 			memory-region = <&vdec_pool>;

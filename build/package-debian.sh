@@ -208,10 +208,10 @@ What works
   1080p60, with the panel at 48 or 50 Hz for films at 24 or 25 fps (Parole and the Media Center play this
   way). Other codecs are decoded by the CPU: fine for SD. Live TV (ATSC, an antenna): the Media Center's
   Live TV scans for channels and plays them, with MediaTek's demodulator firmware, which fire.sh copies
-  from the TV into netcast/mainline/firmware.
+  from the TV into netcast/mainline/firmware. The HDMI inputs, in the Media Center: 1080p60 sources, no sound.
 
 Not working
-  The HDMI inputs, interlaced video, hardware decoding of codecs other than H.264 and MPEG-2, GPU
+  HDMI sound and other HDMI modes, interlaced video, hardware decoding of codecs other than H.264 and MPEG-2, GPU
   acceleration of the desktop.
 
 GPU test (for developers)

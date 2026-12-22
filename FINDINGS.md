@@ -492,6 +492,30 @@ Writes while the path runs do nothing: the regen import (`0xf00231b0` bit 25) la
 Found with a grey frame with a white 2-pixel border: the left line was missing, and the right one sat
 inside the panel (2026-12-22).
 
+### HDMI inputs
+
+Media Center lists "HDMI n" for each port: mt5398-vplane's sysfs `hdmi` (0 off, 1.. the port; group video
+through a udev rule) shows the input on the video plane with the desktop off, Back goes back. HDMI 1 and 2
+show a laptop's 1080p60 desktop (2026-12-22). HDMI 3, marked MHL, showed nothing even in LG's system.
+
+- LG's receiver keeps running after the jump: LG sets it up at boot whatever input is shown. It sits at
+  `0xf002c000`, with its PHY at `0xf0062000`. HDMI goes straight into the main path, not through B2R.
+- Showing a port: the port's words, then CKGEN `0xf000d3e0` = 1 (the main path's input clock; 0 for B2R,
+  put back by `vplane_path_undo_live`), then the HDMI path table and the usual import triggers.
+- The path table (456 words) holds LG's state on HDMI 1: the 1080p and rate tables' addresses plus 47 more
+  that differ from LG playing a 1080p60 file. Among them are the input selection `0xf0022420`/`0xf00227fc`,
+  the input block's sizes (`0xf00227c0`..`0xf00227e8`) and colour conversion at `0xf0023090`..`0xf002309c`.
+  The path is the same on HDMI 1 and 2.
+- Per port (143 words): CKGEN `0xf000d3c4`, `0xf000d740`, `0xf000d744`; one PHY block per port at
+  `0xf0062000 + 0x100 * port`, and per-port receiver blocks that swap values with the port shown. LG on
+  an antenna channel differs from LG on HDMI in only 12 receiver words.
+- `src/mainline/vplanetest/mkhdmi.py` generates `mt5398-vplane-path-hdmi.h` from the snapshots
+  `tv_dump/vplane/hdmi{1,2,3}{a,b}-stock` and `play1080p60-stock` (`tvin-stock`: LG on an antenna
+  channel). `tools/hdmidiff.py` compares two pairs of them. The DT gives the port count
+  (`mediatek,hdmi-ports`; other NetCast models have other counts) and the "hdmi"/"hdmi-phy" windows.
+- Not done: sources other than 1080p60 (the tables are LG's state for one), following mode changes or a
+  replugged cable, sound, HDCP, the MHL port.
+
 ### Films at 48 and 50 Hz
 
 mt5398-vplane picks the mode from the frame rate given with `VIDIOC_S_PARM`: 23.976 and 24 fps run B2R at 24 Hz
@@ -632,9 +656,10 @@ Only ever boot a new kernel on a TV that passes `ncpreflight`.
 
 - Tuner: an EPG from PSIP; a full-stream filter (PID 0x2000) if the demux has one; analog (the "ATD"
   demodulator) and QAM untested. Media Center froze the TV once on starting a channel (not reproduced).
-- To do: the HDMI inputs (shown on the video plane); interlaced decoding (MPEG-2 field pictures and H.264
+- HDMI: other source modes, sound, HDCP, the MHL port ([HDMI inputs](#hdmi-inputs)).
+- To do: interlaced decoding (MPEG-2 field pictures and H.264
   MBAFF/PAFF in mt5398-vdec, then deinterlacing on the path), which most ATSC 1080i channels need.
-- Not working: the HDMI inputs, interlaced video,
+- Not working: interlaced video,
   hardware decoding of anything but H.264 and MPEG-2, MPEG-2 field pictures.
 - GPU: no desktop integration (X11, Wayland, GBM, Mesa); an accelerated desktop would have to scan GPU memory
   out directly. Open questions in [docs/sgx544.md](docs/sgx544.md).

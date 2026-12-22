@@ -23,6 +23,9 @@ nothing of this window shows over a movie); music goes to PipeWire.
 Live TV: the channels ncplus-tvscan (tvscan.py) found, played by playbin as dvb://<name>
 (dvbbasebin, which reads the same channel list); MPEG-2 is decoded by mt5398-vdec too.
 
+HDMI n: mt5398-vplane shows the input on the video plane itself (its sysfs "hdmi", writable by
+group video through a udev rule), the desktop off; Back leaves. No sound from HDMI yet.
+
 Keys are matched by X key code (evdev code + 8), the remote's keymap being lg-micom-ir.c.
 The panel's volume plugin grabs the media keys (Play, ...) and sends them to MPRIS players,
 so the player is also on D-Bus as org.mpris.MediaPlayer2.ncplus_media.
@@ -86,6 +89,7 @@ SCOPE_FRAMES = 576		# samples across the scope (13 ms at 44.1 kHz), every other 
 NO_PICTURE_AFTER = 8		# s of movie with no frame shown: say why and stop
 TVSCAN = os.environ.get('NCPLUS_TVSCAN', '/usr/local/lib/ncplus/tvscan.py')
 DVB_ADAPTER = '/dev/dvb/adapter0'
+VPLANE_SYSFS = '/sys/bus/platform/drivers/mt5398-vplane'	# its device's hdmi, hdmi_ports
 TV_CHANNELS = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),
 			   'gstreamer-1.0', 'dvb-channels.conf')	# tvscan.py's list, dvbbasebin's file
 EXIT_REMOTE = 3		# a second copy handed over to the running one: the wrapper leaves things be
@@ -1327,6 +1331,27 @@ class Mpris:
 			log('MPRIS:', e.message)
 
 
+def hdmi_attr(name):
+	"""The path of the video plane's sysfs attribute @name, or None."""
+	try:
+		for d in os.listdir(VPLANE_SYSFS):
+			p = os.path.join(VPLANE_SYSFS, d, name)
+			if os.path.exists(p):
+				return p
+	except OSError:
+		pass
+	return None
+
+
+def hdmi_ports():
+	p = hdmi_attr('hdmi_ports')
+	try:
+		with open(p) as f:
+			return int(f.read())
+	except (TypeError, OSError, ValueError):
+		return 0
+
+
 def row_box(icon, text, dim=None, faint=False):
 	box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
 	i = Gtk.Label(label=icon, xalign=0.5)
@@ -1370,6 +1395,7 @@ class MediaCenter(Gtk.Application):
 		self.track = -1
 		self.movie = None
 		self.channel = None		# Live TV: the channel playing
+		self.hdmi = 0			# the HDMI input shown, from 1
 		self.was_live = False		# what stop_movie() stopped was a channel
 		self.scan = None		# Live TV: the running channel scan (Popen)
 		self.scan_status = ''
@@ -1489,6 +1515,7 @@ class MediaCenter(Gtk.Application):
 		self.tv_list, sw = self.make_list(self.on_tv_row)
 		self.stack.add_named(sw, 'tv')
 		self.stack.add_named(self.build_confirm(), 'confirm')
+		self.stack.add_named(self.build_hdmi(), 'hdmi')
 
 		self.bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
 		self.bar.get_style_context().add_class('bar')
@@ -1628,6 +1655,8 @@ class MediaCenter(Gtk.Application):
 	# ---- pages ------------------------------------------------------------------------------
 
 	def set_page(self, name):
+		if self.hdmi and name != 'hdmi':
+			self.set_hdmi(0)
 		self.page = name
 		self.fullviz.hide()
 		self.paint_direct(False)
@@ -1657,6 +1686,9 @@ class MediaCenter(Gtk.Application):
 			rows.append(row_box('▶', 'Live TV', 'scanning for channels' if self.scan else
 					    '%d channels' % n if n else 'no channels yet: scan for them'))
 			self.home_items.append(('tv', None))
+		for port in range(1, hdmi_ports() + 1):
+			rows.append(row_box('▭', 'HDMI %d' % port))
+			self.home_items.append(('hdmi', port))
 		for name, path in self.conf['folders']:
 			rows.append(row_box('▸', name, path))
 			self.home_items.append(('folder', (name, path)))
@@ -1677,6 +1709,8 @@ class MediaCenter(Gtk.Application):
 			self.show_playing()
 		elif what == 'tv':
 			self.show_tv()
+		elif what == 'hdmi':
+			self.show_hdmi(data)
 		elif what == 'folder':
 			self.root = data
 			self.open_folder(data[1])
@@ -1781,6 +1815,50 @@ class MediaCenter(Gtk.Application):
 			self.show_tv()
 		else:
 			self.back_to_browser()
+
+	# ---- HDMI inputs --------------------------------------------------------------------------
+
+	def build_hdmi(self):
+		"""Black: the video plane shows the input in place of the whole desktop."""
+		area = Gtk.DrawingArea()
+		area.connect('draw', lambda w, cr: (cr.set_source_rgb(0, 0, 0), cr.paint(), False)[2])
+		return area
+
+	def set_hdmi(self, port):
+		"""Show HDMI input @port (0: none). False if the driver refused."""
+		p = hdmi_attr('hdmi')
+		try:
+			with open(p, 'w') as f:
+				f.write('%d\n' % port)
+		except (TypeError, OSError) as e:
+			log('hdmi %d:' % port, e)
+			if port:
+				self.toast("Can't show HDMI %d: %s" % (port, getattr(e, 'strerror', None) or e))
+			return False
+		self.hdmi = port
+		return True
+
+	def show_hdmi(self, port):
+		if self.player.active:
+			self.stop_movie() if self.player.video else self.player.stop()
+		self.set_page('hdmi')
+		self.title_label.set_text('HDMI %d' % port)
+		self.where.set_text('')
+		self.bar.set_visible(False)
+		self.win.set_focus(None)
+		if not self.set_hdmi(port):
+			self.show_home()
+			return
+		self.set_dpms(False)		# no screen blanking while an input shows
+		self.toast('HDMI %d   Back returns' % port, seconds=3)
+
+	def key_hdmi(self, key, in_bar):
+		if key == 'back':
+			self.set_hdmi(0)
+			self.set_dpms(True)
+			self.show_home()
+			return True
+		return True			# nothing else here: keys don't reach the hidden menus
 
 	# ---- live TV ----------------------------------------------------------------------------
 
@@ -2215,7 +2293,7 @@ class MediaCenter(Gtk.Application):
 		if self.peek_until:
 			if now >= self.peek_until:
 				self.go_dark()
-		elif (minutes and not self.dark and self.page not in ('movie', 'visual')
+		elif (minutes and not self.dark and self.page not in ('movie', 'visual', 'hdmi')
 		      and not (self.player.active and self.player.video)
 		      and now - self.last_active >= minutes * 60):
 			if not self.go_dark():
@@ -2254,6 +2332,8 @@ class MediaCenter(Gtk.Application):
 		if key == 'home':
 			if self.page == 'movie':
 				self.stop_movie()
+			if self.page == 'hdmi':
+				self.set_dpms(True)
 			self.show_home()
 			return True
 		if key == 'exit':
@@ -2559,6 +2639,8 @@ class MediaCenter(Gtk.Application):
 	def quit_app(self):
 		if self.scan:
 			self.scan.terminate()
+		if self.hdmi:
+			self.set_hdmi(0)
 		if getattr(self, 'player', None):
 			self.player.stop()
 		self.set_dpms(True)
