@@ -479,6 +479,19 @@ plays through it.
 `mt5398-vdec` decodes H.264 and MPEG-2 into tiled frames that `mt5398-vplane` scans out on the video plane (B2R) with no
 copy; `netcastsink` and GStreamer's v4l2codecs (patched) drive them.
 
+### LG's crop after a live input
+
+`fire.sh` presses HOME, so LG shows its TV input before the jump and leaves its crop for it in the regen
+block: `0xf00231bc` and `0xf00231c0` both `0x000c0015` (21 pixels from the left, 12 lines from the top;
+`0xf00231c8` then reads back 1259 x 708). The scaler still scales a 1280 x 720 window, so the picture sat
+21 pixels left and 12 lines up: the left and top edges were cut off, and on the right and at the bottom
+it showed what follows the picture in memory (a black column, then the next tile row; noise from
+whatever lay after the buffer, worse after MPEG-2 sessions). Both words are 0 in all of LG's own player
+states; mt5398-vplane now clears them before setting up the path, with the other live-input words.
+Writes while the path runs do nothing: the regen import (`0xf00231b0` bit 25) latches only during setup.
+Found with a grey frame with a white 2-pixel border: the left line was missing, and the right one sat
+inside the panel (2026-12-22).
+
 ### Films at 48 and 50 Hz
 
 mt5398-vplane picks the mode from the frame rate given with `VIDIOC_S_PARM`: 23.976 and 24 fps run B2R at 24 Hz
@@ -619,8 +632,6 @@ Only ever boot a new kernel on a TV that passes `ncpreflight`.
 
 - Tuner: an EPG from PSIP; a full-stream filter (PID 0x2000) if the demux has one; analog (the "ATD"
   demodulator) and QAM untested. Media Center froze the TV once on starting a channel (not reproduced).
-- Video plane: the 720p mode shows a line of noise along the bottom and a black column on the right
-  (1080p is clean but for slight noise at the bottom); after MPEG-2 sessions the top gets noisy too.
 - To do: the HDMI inputs (shown on the video plane); interlaced decoding (MPEG-2 field pictures and H.264
   MBAFF/PAFF in mt5398-vdec, then deinterlacing on the path), which most ATSC 1080i channels need.
 - Not working: the HDMI inputs, interlaced video,
