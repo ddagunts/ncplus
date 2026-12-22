@@ -21,11 +21,20 @@
  * demodulator; two properties are then set as LG has them, which si2157 can't (see
  * dtd_set_frontend()).
  *
- * No transport stream yet: the demodulator's TS goes to the SoC's demux, which has no driver.
- * A software demux is registered so that the usual DVB tools can open the adapter.
+ * The transport stream goes to the SoC's demux (0xf0017000, the "mediatek,demux" node;
+ * mt5398-dmx switched off what LG left running). Packets only leave it through the demux's
+ * per-PID processor, so each PID a feed asks for gets an entry of its own, set up as LG's
+ * _DMX_SetPid does for raw TS (type 0x47): enabled in the PID index table at +0xc00 with
+ * flags 0x4120, its processor entry at +0x2000 + 96 * i pointing at a ring of whole packets,
+ * which the processor fills (write pointer +0x20) while the host moves the read pointer
+ * (+0x24). A pending demux interrupt holds the processor, and there is no interrupt
+ * handler, so a work item polls every tick: it acknowledges the interrupts as LG's
+ * _DmxIrqHandler does and hands new packets to the software demux, which does the section
+ * and PES filtering. A request for the whole stream (PID 0x2000) can't be served.
  */
 
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/i2c.h>
 #include <linux/io.h>
@@ -33,8 +42,10 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #include <media/dmxdev.h>
 #include <media/dvb_demux.h>
@@ -60,6 +71,33 @@
 #define DTD_CTRL	0x000	/* RISC control/state */
 #define DTD_CHIP	0x0d9	/* bits 7:5 = 1 */
 
+/* demux (mediatek,demux) */
+#define DMX_PID(i)	(0xc00 + 4 * (i))	/* PID index table */
+#define  PID_ENABLE	BIT(31)
+#define  PID_RAW	0x4120			/* to the processor, as LG's raw TS entries */
+#define DMX_UP(i)	(0x2000 + 96 * (i))	/* per-PID processor entries */
+#define  UP_TYPE	0x00
+#define   TYPE_RAW	0x57			/* LG's 0x47 with bit 4 (processor on) */
+#define  UP_MASK	0x10
+#define  UP_START	0x14
+#define  UP_END		0x18			/* last byte */
+#define  UP_PKT		0x1c
+#define  UP_WP		0x20
+#define  UP_RP		0x24
+#define  UP_HSTART	0x28			/* PES header ring, unused for raw TS */
+#define  UP_HEND	0x2c
+#define DMX_SIZE	0x3000
+
+#define TS_PKT		188
+#define RING_PKTS	2048			/* 385024 bytes: 150 ms at 19.4 Mbit/s */
+#define RING_SIZE	(RING_PKTS * TS_PKT)
+#define HDR_SIZE	0x2000
+#define BUF_SIZE	PAGE_ALIGN(RING_SIZE + HDR_SIZE)
+#define NUM_PIDS	16
+
+/* demux interrupt status words acknowledged by writing back what they read (_DmxIrqHandler) */
+static const u16 dmx_acks[] = { 0x140, 0x160, 0x164, 0x180, 0x1c0, 0x1c4, 0x2d4 };
+
 /* firmware commands (byte 7) */
 #define CMD_SET_VARS	0x37
 #define CMD_STATUS	0x20
@@ -73,6 +111,14 @@ static bool verbose;
 module_param(verbose, bool, 0644);
 MODULE_PARM_DESC(verbose, "log every status reply");
 
+struct dtd_pid {
+	u16 pid;
+	unsigned int users;
+	void *buf;
+	dma_addr_t dma;
+	u32 rp;
+};
+
 struct dtd {
 	struct device *dev;
 	void __iomem *base;
@@ -85,6 +131,13 @@ struct dtd {
 	struct dmxdev dmxdev;
 	struct i2c_adapter *tuner_i2c;
 	struct i2c_client *tuner;
+
+	void __iomem *dmx;
+	struct mutex pid_lock;		/* pids[] */
+	struct dtd_pid pids[NUM_PIDS];
+	unsigned int active;
+	struct delayed_work poll;
+	bool warned;
 };
 
 static u8 dtd_rb(struct dtd *d, u32 reg)
@@ -379,6 +432,8 @@ static int dtd_read_status(struct dvb_frontend *fe, enum fe_status *status)
 	mutex_lock(&d->lock);
 	ret = d->booted ? dtd_cmd(d, cmd, r) : -ENODEV;
 	mutex_unlock(&d->lock);
+	if (ret == -ETIMEDOUT)		/* busy acquiring (after a tune): no lock yet */
+		return 0;
 	if (ret)
 		return ret;
 	if (verbose)
@@ -429,9 +484,156 @@ static const struct dvb_frontend_ops dtd_ops = {
 	.tune = dtd_tune,
 };
 
-/* No hardware TS path yet: the feeds only exist so tools can set them up. */
-static int dtd_start_feed(struct dvb_demux_feed *feed) { return 0; }
-static int dtd_stop_feed(struct dvb_demux_feed *feed) { return 0; }
+static void dtd_pid_off(struct dtd *d, unsigned int i)
+{
+	struct dtd_pid *p = &d->pids[i];
+
+	writel(0, d->dmx + DMX_PID(i));
+	writel(0, d->dmx + DMX_UP(i) + UP_TYPE);
+	usleep_range(1000, 2000);		/* a packet in flight */
+	dma_free_coherent(d->dev, BUF_SIZE, p->buf, p->dma);
+	p->buf = NULL;
+	p->users = 0;
+}
+
+static int dtd_pid_on(struct dtd *d, unsigned int i, u16 pid)
+{
+	struct dtd_pid *p = &d->pids[i];
+	void __iomem *up = d->dmx + DMX_UP(i);
+	u32 ring, hdr;
+
+	/* from CMA: 384 KB of contiguous pages are often not there after a while otherwise */
+	p->buf = dma_alloc_coherent(d->dev, BUF_SIZE, &p->dma, GFP_KERNEL);
+	if (!p->buf)
+		return -ENOMEM;
+	ring = p->dma;
+	hdr = ring + RING_SIZE;
+	p->pid = pid;
+	p->users = 1;
+	p->rp = ring;
+
+	writel(0, d->dmx + DMX_PID(i));
+	writel(TYPE_RAW, up + UP_TYPE);
+	writel(0, up + 0x04);
+	writel(0, up + 0x08);
+	writel(0, up + 0x0c);
+	writel(~0, up + UP_MASK);
+	writel(ring, up + UP_START);
+	writel(ring + RING_SIZE - 1, up + UP_END);
+	writel(ring, up + UP_PKT);
+	writel(ring, up + UP_WP);
+	writel(ring, up + UP_RP);
+	writel(hdr, up + UP_HSTART);
+	writel(hdr + 0x1f7f, up + UP_HEND);
+	writel(hdr, up + 0x30);
+	writel(hdr, up + 0x34);
+	writel(hdr, up + 0x38);
+	writel(PID_ENABLE | (u32)pid << 16 | PID_RAW, d->dmx + DMX_PID(i));
+	return 0;
+}
+
+/* Hands the packets between rp and wp (one contiguous piece) to the software demux. */
+static void dtd_push(struct dtd *d, struct dtd_pid *p, u32 from, u32 to)
+{
+	u32 off = from - p->dma, len = to - from;
+
+	if (!len)
+		return;
+	if (len % TS_PKT && !d->warned) {
+		d->warned = true;
+		dev_warn(d->dev, "PID 0x%x: %u bytes, not whole packets\n", p->pid, len);
+	}
+	dvb_dmx_swfilter_packets(&d->demux, p->buf + off, len / TS_PKT);
+}
+
+static void dtd_poll(struct work_struct *work)
+{
+	struct dtd *d = container_of(work, struct dtd, poll.work);
+	unsigned int i;
+	u32 v, wp, end;
+
+	mutex_lock(&d->pid_lock);
+	for (i = 0; i < ARRAY_SIZE(dmx_acks); i++) {
+		v = readl(d->dmx + dmx_acks[i]);
+		if (v)
+			writel(v, d->dmx + dmx_acks[i]);
+	}
+	for (i = 0; i < NUM_PIDS; i++) {
+		struct dtd_pid *p = &d->pids[i];
+
+		if (!p->users)
+			continue;
+		end = p->dma + RING_SIZE;
+		wp = readl(d->dmx + DMX_UP(i) + UP_WP);
+		if (wp == end)
+			wp = p->dma;
+		if (wp < p->dma || wp > end)
+			continue;
+		if (wp < p->rp) {
+			dtd_push(d, p, p->rp, end);
+			p->rp = p->dma;
+		}
+		dtd_push(d, p, p->rp, wp);
+		p->rp = wp;
+		writel(wp, d->dmx + DMX_UP(i) + UP_RP);
+	}
+	if (d->active)
+		schedule_delayed_work(&d->poll, 1);
+	mutex_unlock(&d->pid_lock);
+}
+
+static int dtd_start_feed(struct dvb_demux_feed *feed)
+{
+	struct dtd *d = feed->demux->priv;
+	unsigned int i, free = NUM_PIDS;
+	int ret = 0;
+
+	if (feed->pid > 0x1fff) {
+		dev_warn(d->dev, "PID 0x%x: only single PIDs can be filtered\n", feed->pid);
+		return -EINVAL;
+	}
+	mutex_lock(&d->pid_lock);
+	for (i = 0; i < NUM_PIDS; i++) {
+		if (d->pids[i].users && d->pids[i].pid == feed->pid) {
+			d->pids[i].users++;
+			goto out;
+		}
+		if (!d->pids[i].users && free == NUM_PIDS)
+			free = i;
+	}
+	if (free == NUM_PIDS) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = dtd_pid_on(d, free, feed->pid);
+	if (ret)
+		goto out;
+	if (!d->active++)
+		schedule_delayed_work(&d->poll, 0);
+out:
+	mutex_unlock(&d->pid_lock);
+	return ret;
+}
+
+static int dtd_stop_feed(struct dvb_demux_feed *feed)
+{
+	struct dtd *d = feed->demux->priv;
+	unsigned int i;
+
+	mutex_lock(&d->pid_lock);
+	for (i = 0; i < NUM_PIDS; i++) {
+		if (!d->pids[i].users || d->pids[i].pid != feed->pid)
+			continue;
+		if (!--d->pids[i].users) {
+			d->pids[i].users = 1;
+			dtd_pid_off(d, i);
+			d->active--;
+		}
+		break;
+	}
+	mutex_unlock(&d->pid_lock);
+	return 0;
+}
 
 static int dtd_attach_tuner(struct dtd *d)
 {
@@ -477,13 +679,27 @@ static int dtd_probe(struct platform_device *pdev)
 	if (IS_ERR(d->base))
 		return PTR_ERR(d->base);
 
-	np = of_parse_phandle(dev->of_node, "mediatek,tuner-i2c", 0);
+	np = of_parse_phandle(dev->of_node, "mediatek,demux", 0);
 	if (!np)
-		return dev_err_probe(dev, -EINVAL, "no mediatek,tuner-i2c\n");
+		return dev_err_probe(dev, -EINVAL, "no mediatek,demux\n");
+	d->dmx = of_iomap(np, 0);	/* mt5398-dmx holds the region */
+	of_node_put(np);
+	if (!d->dmx)
+		return -ENOMEM;
+	mutex_init(&d->pid_lock);
+	INIT_DELAYED_WORK(&d->poll, dtd_poll);
+
+	np = of_parse_phandle(dev->of_node, "mediatek,tuner-i2c", 0);
+	if (!np) {
+		ret = dev_err_probe(dev, -EINVAL, "no mediatek,tuner-i2c\n");
+		goto err_dmxmap;
+	}
 	d->tuner_i2c = of_find_i2c_adapter_by_node(np);
 	of_node_put(np);
-	if (!d->tuner_i2c)
-		return -EPROBE_DEFER;
+	if (!d->tuner_i2c) {
+		ret = -EPROBE_DEFER;
+		goto err_dmxmap;
+	}
 
 	ret = dvb_register_adapter(&d->adap, "MT5398", THIS_MODULE, dev, adapter_nr);
 	if (ret < 0)
@@ -528,6 +744,8 @@ err_adap:
 	dvb_unregister_adapter(&d->adap);
 err_i2c:
 	i2c_put_adapter(d->tuner_i2c);
+err_dmxmap:
+	iounmap(d->dmx);
 	return ret;
 }
 
@@ -542,6 +760,8 @@ static void dtd_remove(struct platform_device *pdev)
 	dvb_frontend_detach(&d->fe);
 	dvb_unregister_adapter(&d->adap);
 	i2c_put_adapter(d->tuner_i2c);
+	cancel_delayed_work_sync(&d->poll);
+	iounmap(d->dmx);
 }
 
 static const struct of_device_id dtd_of_match[] = {

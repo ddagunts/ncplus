@@ -206,13 +206,13 @@ What works
   Ethernet and Wi-Fi; Bluetooth keyboards with a USB dongle; the LG remote; backlight brightness, following
   the room light. Video: H.264 is decoded by the TV's hardware and shown on its video plane, smooth up to
   1080p60, with the panel at 48 or 50 Hz for films at 24 or 25 fps (Parole and the Media Center play this
-  way). Other codecs are decoded by the CPU: fine for SD.
+  way). Other codecs are decoded by the CPU: fine for SD. Live TV (ATSC, an antenna): the Media Center's
+  Live TV scans for channels and plays them, with MediaTek's demodulator firmware, which fire.sh copies
+  from the TV into netcast/mainline/firmware.
 
 Not working
-  Watching TV: the tuner locks ATSC channels (DVB adapter 0, with MediaTek's demodulator firmware, which
-  fire.sh copies from the TV into netcast/mainline/firmware), but the stream doesn't reach Linux yet. The
-  HDMI inputs, interlaced video, hardware decoding of codecs other than H.264, GPU acceleration of the
-  desktop.
+  The HDMI inputs, interlaced video, hardware decoding of codecs other than H.264 and MPEG-2, GPU
+  acceleration of the desktop.
 
 GPU test (for developers)
   The PowerVR SGX544 runs under Debian with LG's own OpenGL ES libraries, which fire.sh copies from the TV

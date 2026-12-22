@@ -398,6 +398,18 @@
 			compatible = "mediatek,mt5398-dtd";
 			reg = <0xf002b000 0x1000>;
 			mediatek,tuner-i2c = <&tuner_i2c>;
+			mediatek,demux = <&demux>;
+		};
+
+		/*
+		 * Transport stream demux: PID index table at +0xc00 (80 words, bit 31 enabled),
+		 * per-PID processor entries at +0x2000 (96 bytes each). LG leaves 8 filters
+		 * running, whose DMA reaches the CMA pools; mt5398-dmx switches them off at
+		 * early_initcall. mt5398-dtd programs its own entries for the transport stream.
+		 */
+		demux: demux@f0017000 {
+			compatible = "mediatek,mt5398-dmx";
+			reg = <0xf0017000 0x3000>;
 		};
 
 		/*

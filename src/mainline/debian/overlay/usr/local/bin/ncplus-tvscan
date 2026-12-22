@@ -1,0 +1,4 @@
+#!/bin/sh
+# ncplus-tvscan: scan for ATSC channels (/usr/local/lib/ncplus/tvscan.py); the Media Center's
+# Live TV > Scan for channels runs the same.
+exec python3 /usr/local/lib/ncplus/tvscan.py "$@"

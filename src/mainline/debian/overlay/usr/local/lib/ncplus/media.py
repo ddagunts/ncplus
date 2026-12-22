@@ -13,12 +13,15 @@ Settings: /run/ncplus-media.conf ($NCPLUS_MEDIA_CONF), written by the media_* he
 rc.local can call (/usr/local/lib/ncplus/rclocal-helpers.sh). One tab-separated setting per line:
     autostart  on|off
     folder     <name>  <path>                          (none: /mnt/share and /mnt)
-    key        red|green|yellow|blue|guide|tv|favourites  <action>   (ACTIONS below)
+    key        red|green|yellow|blue|guide|tv|favourites  <action>   (ACTIONS below; tv: Live TV)
 The screen timer's and the visualizer's settings are kept in ~/.config/ncplus/media-state.
 
 Playback is GStreamer's playbin, as in Parole: H.264 is decoded by mt5398-vdec and shown full
 screen on the video plane by netcastsink (the kernel turns the desktop off meanwhile, so
 nothing of this window shows over a movie); music goes to PipeWire.
+
+Live TV: the channels ncplus-tvscan (tvscan.py) found, played by playbin as dvb://<name>
+(dvbbasebin, which reads the same channel list); MPEG-2 is decoded by mt5398-vdec too.
 
 Keys are matched by X key code (evdev code + 8), the remote's keymap being lg-micom-ir.c.
 The panel's volume plugin grabs the media keys (Play, ...) and sends them to MPRIS players,
@@ -26,6 +29,7 @@ so the player is also on D-Bus as org.mpris.MediaPlayer2.ncplus_media.
 """
 import colorsys
 import math
+import urllib.parse
 import os
 import random
 import re
@@ -80,6 +84,10 @@ FULL_CYCLE = 30			# s of each full-screen pattern in Cycle
 FULL_W, FULL_H = 480, 270	# the full-screen visuals' own size: X scales it to the screen
 SCOPE_FRAMES = 576		# samples across the scope (13 ms at 44.1 kHz), every other drawn
 NO_PICTURE_AFTER = 8		# s of movie with no frame shown: say why and stop
+TVSCAN = os.environ.get('NCPLUS_TVSCAN', '/usr/local/lib/ncplus/tvscan.py')
+DVB_ADAPTER = '/dev/dvb/adapter0'
+TV_CHANNELS = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),
+			   'gstreamer-1.0', 'dvb-channels.conf')	# tvscan.py's list, dvbbasebin's file
 EXIT_REMOTE = 3		# a second copy handed over to the running one: the wrapper leaves things be
 
 AUDIO_EXT = {'mp3', 'flac', 'ogg', 'oga', 'opus', 'm4a', 'm4b', 'aac', 'wav', 'wma', 'ape', 'mka',
@@ -104,7 +112,8 @@ KEYCODES = {
 }
 COLOURS = [('red', '#e5534b'), ('green', '#57ab5a'), ('yellow', '#e0b03a'), ('blue', '#4a8fe7')]
 BINDABLE = [c for c, _ in COLOURS] + ['guide', 'tv', 'favourites']
-DEFAULT_KEYS = {'red': 'backlight', 'green': 'screentimer', 'yellow': 'visualizer', 'blue': 'exit'}
+DEFAULT_KEYS = {'red': 'backlight', 'green': 'screentimer', 'yellow': 'visualizer', 'blue': 'exit',
+		'tv': 'livetv'}
 
 # action name -> button label; what each does is MediaCenter.act_<name>
 ACTIONS = {
@@ -113,6 +122,7 @@ ACTIONS = {
 	'visualizer': 'Visualizer',	# VIZ_CHOICES: the button shows which
 	'exit': 'Exit to desktop',
 	'home': 'Top menu',
+	'livetv': 'Live TV',
 	'playpause': 'Play / Pause',
 	'none': None,
 }
@@ -841,7 +851,8 @@ def default_folders(share='/mnt/share', drives='/mnt'):
 
 
 def load_state():
-	st = {'screen_timer': 0, 'visualizer': 'bars', 'fullscreen': 'cycle', 'audio_lang': ''}
+	st = {'screen_timer': 0, 'visualizer': 'bars', 'fullscreen': 'cycle', 'audio_lang': '',
+	      'tv_channel': ''}
 	try:
 		with open(STATE, encoding='utf-8') as f:
 			for ln in f.read().splitlines():
@@ -854,9 +865,21 @@ def load_state():
 					st[k] = v
 				elif k == 'audio_lang' and v.isalpha() and len(v) <= 8:
 					st[k] = v
+				elif k == 'tv_channel':
+					st[k] = v
 	except OSError:
 		pass
 	return st
+
+
+def load_channels(path=TV_CHANNELS):
+	"""The names of the channels in tvscan.py's list, in its order ("5.1 WTTG", ...)."""
+	kf = GLib.KeyFile()
+	try:
+		kf.load_from_file(path, GLib.KeyFileFlags.NONE)
+	except GLib.Error:
+		return []
+	return list(kf.get_groups()[0])
 
 
 def lang_key(code):
@@ -967,7 +990,7 @@ class Player:
 			sink = Gst.ElementFactory.make('fakesink')
 		self.pb.set_property('video-sink', sink)
 		self.pb.set_property('audio-filter', None if video else self.visualizer_input())
-		self.pb.set_property('uri', Gst.filename_to_uri(path))
+		self.pb.set_property('uri', path if '://' in path else Gst.filename_to_uri(path))
 		self.paused = False
 		self.active = True
 		if self.pb.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
@@ -1346,6 +1369,12 @@ class MediaCenter(Gtk.Application):
 		self.queue = []			# music: the audio files of one folder
 		self.track = -1
 		self.movie = None
+		self.channel = None		# Live TV: the channel playing
+		self.was_live = False		# what stop_movie() stopped was a channel
+		self.scan = None		# Live TV: the running channel scan (Popen)
+		self.scan_status = ''
+		self.scan_found = 0
+		self.channels = []		# the channel list's rows
 		self.root = None		# (name, path) of the folder opened from the top menu
 		self.cwd = None
 		self.focus_memory = {}		# folder -> name of the row last focused in it
@@ -1457,6 +1486,8 @@ class MediaCenter(Gtk.Application):
 		self.stack.add_named(sw, 'browser')
 		self.stack.add_named(self.build_playing(), 'playing')
 		self.stack.add_named(self.build_movie(), 'movie')
+		self.tv_list, sw = self.make_list(self.on_tv_row)
+		self.stack.add_named(sw, 'tv')
 		self.stack.add_named(self.build_confirm(), 'confirm')
 
 		self.bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=24)
@@ -1621,6 +1652,11 @@ class MediaCenter(Gtk.Application):
 		if self.player.active and not self.player.video:
 			rows.append(row_box('♪', 'Now Playing', self.now_name()))
 			self.home_items.append(('playing', None))
+		if os.path.exists(DVB_ADAPTER):
+			n = len(load_channels())
+			rows.append(row_box('▶', 'Live TV', 'scanning for channels' if self.scan else
+					    '%d channels' % n if n else 'no channels yet: scan for them'))
+			self.home_items.append(('tv', None))
 		for name, path in self.conf['folders']:
 			rows.append(row_box('▸', name, path))
 			self.home_items.append(('folder', (name, path)))
@@ -1639,6 +1675,8 @@ class MediaCenter(Gtk.Application):
 		what, data = self.home_items[row.get_index()]
 		if what == 'playing':
 			self.show_playing()
+		elif what == 'tv':
+			self.show_tv()
 		elif what == 'folder':
 			self.root = data
 			self.open_folder(data[1])
@@ -1737,6 +1775,117 @@ class MediaCenter(Gtk.Application):
 			return
 		self.show_home()
 
+	def leave_movie(self):
+		"""After a movie or a channel: back to the folder, or to the channel list."""
+		if self.was_live:
+			self.show_tv()
+		else:
+			self.back_to_browser()
+
+	# ---- live TV ----------------------------------------------------------------------------
+
+	def show_tv(self):
+		self.channels = load_channels()
+		rows = [row_box('▶', name) for name in self.channels]
+		rows.append(row_box('⟳', 'Scanning for channels…' if self.scan else 'Scan for channels',
+				    self.scan_status if self.scan else
+				    'about two minutes; replaces the list' if self.channels else
+				    'about two minutes', faint=bool(self.scan)))
+		focus = self.channels.index(self.state['tv_channel']) \
+			if self.state['tv_channel'] in self.channels else 0
+		self.title_label.set_text('Live TV')
+		self.where.set_text(self.scan_status if self.scan else
+				    '' if self.channels else 'No channels yet: scan for them with the antenna connected')
+		self.set_page('tv')
+		self.fill(self.tv_list, rows, focus)
+
+	@guarded
+	def on_tv_row(self, lb, row):
+		i = row.get_index()
+		if i < len(self.channels):
+			self.play_channel(self.channels[i])
+		elif not self.scan:
+			self.start_scan()
+
+	def play_channel(self, name):
+		if self.scan:
+			self.toast('Wait for the channel scan to finish')
+			return
+		self.wake()
+		self.queue, self.track = [], -1
+		self.movie, self.channel = None, name
+		self.state['tv_channel'] = name
+		save_state(self.state)
+		if not self.player.play('dvb://' + urllib.parse.quote(name), video=True):
+			self.channel = None
+			self.toast("Can't play %s" % name)
+			return
+		self.set_dpms(False)
+		self.movie_t0 = time.monotonic()
+		self.movie_checked = False
+		self.title_label.set_text(name)
+		self.where.set_text('Live TV')
+		self.mv_title.set_text(name)
+		self.set_page('movie')
+		self.win.set_focus(None)
+		self.refresh_movie()
+		self.mpris.changed()
+
+	def step_channel(self, step):
+		chans = load_channels()
+		if not chans:
+			return
+		i = chans.index(self.channel) if self.channel in chans else -step
+		self.play_channel(chans[(i + step) % len(chans)])
+
+	def start_scan(self):
+		if self.player.active and self.player.video:
+			self.stop_movie()
+		try:
+			self.scan = subprocess.Popen([sys.executable, TVSCAN], stdout=subprocess.PIPE,
+						     stderr=subprocess.STDOUT, text=True, bufsize=1)
+		except OSError as e:
+			self.toast("Can't scan: %s" % e)
+			return
+		self.scan_found = 0
+		self.scan_status = 'Looking for the first channel…'
+		GLib.io_add_watch(self.scan.stdout, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP,
+				  self.on_scan_output)
+		if self.page == 'tv':
+			self.show_tv()
+
+	def on_scan_output(self, f, cond):
+		line = f.readline() if cond & GLib.IO_IN else ''
+		if line:
+			log('tvscan:', line.rstrip())
+			w = line.split(None, 4)
+			if w[:1] == ['rf'] and len(w) >= 4:
+				if w[3] == 'lock' and len(w) > 4:
+					self.scan_found += len(w[4].split(' | '))
+				self.scan_status = 'RF channel %s of 36 (%s MHz): %d TV channels found' % (
+					w[1], w[2], self.scan_found)
+			elif w[:1] == ['error']:
+				self.toast("Can't scan: %s" % line.split(None, 1)[-1].strip(), seconds=8)
+			if self.page == 'tv':
+				self.where.set_text(self.scan_status)
+			return True
+		self.scan.wait()
+		self.scan = None
+		n = len(load_channels())
+		self.toast('Scan done: %d channels' % n if n else
+			   'No channels found: is the antenna connected?', seconds=6)
+		if self.page == 'tv':
+			self.show_tv()
+		elif self.page == 'home':
+			self.show_home()
+		return False
+
+	def key_tv(self, key, in_bar):
+		if key == 'back' and not in_bar:
+			self.show_home()
+			return True
+		return False
+
 	# ---- music ------------------------------------------------------------------------------
 
 	def play_music(self, folder, start_name=None):
@@ -1791,6 +1940,8 @@ class MediaCenter(Gtk.Application):
 			self.start_track()
 
 	def now_name(self):
+		if self.player.video and self.channel:
+			return self.channel
 		if self.player.video and self.movie:
 			return ui(os.path.splitext(os.path.basename(self.movie))[0])
 		if 0 <= self.track < len(self.queue):
@@ -1832,7 +1983,7 @@ class MediaCenter(Gtk.Application):
 	def play_movie(self, path):
 		self.wake()
 		self.queue, self.track = [], -1
-		self.movie = path
+		self.movie, self.channel = path, None
 		if not self.player.play(path, video=True):
 			self.toast("Can't play %s" % os.path.basename(path))
 			return
@@ -1850,7 +2001,8 @@ class MediaCenter(Gtk.Application):
 	def refresh_movie(self):
 		p = self.player
 		self.mv_state.set_text('Paused' if p.paused else 'Playing')
-		self.mv_time.set_text('%s  /  %s' % (fmt_time(p.position()), fmt_time(p.duration())))
+		self.mv_time.set_text('Live' if self.channel else
+				      '%s  /  %s' % (fmt_time(p.position()), fmt_time(p.duration())))
 
 	def describe(self, r):
 		codec = self.player.tags.get('video-codec')
@@ -1908,13 +2060,15 @@ class MediaCenter(Gtk.Application):
 			return
 		self.movie_checked = True
 		r = p.report()
-		log('movie %s: %s' % (ui(self.movie or ''), self.describe(r)))
+		log('movie %s: %s' % (self.channel or ui(self.movie or ''), self.describe(r)))
 		if r['rendered'] == 0:
 			soft = [d for d in r['decoders'] if d.startswith('avdec_')]
-			why = ('It is decoded on the CPU (%s), which is too slow for it: only H.264 is '
-			       'decoded by the TV.' % soft[0]) if soft else 'No frame reached the screen.'
+			why = ('It is decoded on the CPU (%s), which is too slow for it: only H.264 and '
+			       'MPEG-2 are decoded by the TV.' % soft[0]) if soft else (
+				'No frame reached the screen: the signal may be too weak.' if self.channel else
+				'No frame reached the screen.')
 			self.stop_movie()
-			self.back_to_browser()
+			self.leave_movie()
 			self.toast('No picture from this movie (%s). %s  Details: %s' % (
 				self.player.tags.get('video-codec') or 'video', why,
 				LOG.replace(os.path.expanduser('~'), '~')), seconds=12)
@@ -1925,6 +2079,7 @@ class MediaCenter(Gtk.Application):
 		self.player.stop()
 		self.set_dpms(True)
 		self.last_active = time.monotonic()	# the screen timer starts again
+		self.was_live, self.channel = self.channel is not None, None
 		self.mpris.changed()
 		movie, self.movie = self.movie, None
 		if movie:
@@ -1952,7 +2107,7 @@ class MediaCenter(Gtk.Application):
 	def on_eos(self):
 		if self.player.video:
 			self.stop_movie()
-			self.back_to_browser()
+			self.leave_movie()
 		elif self.track + 1 < len(self.queue):
 			self.track += 1
 			self.start_track()
@@ -1966,9 +2121,9 @@ class MediaCenter(Gtk.Application):
 
 	def on_error(self, message):
 		self.toast("Can't play this: %s" % message)
-		if self.page == 'movie' or self.movie:
+		if self.page == 'movie' or self.movie or self.channel:
 			self.stop_movie()
-			self.back_to_browser()
+			self.leave_movie()
 		elif self.track + 1 < len(self.queue):
 			self.track += 1
 			self.start_track()
@@ -2198,6 +2353,15 @@ class MediaCenter(Gtk.Application):
 		if in_bar:
 			return False
 		steps = {'left': -10, 'right': 10, 'down': -60, 'up': 60, 'rew': -30, 'ff': 30}
+		if self.channel:		# live TV: CH+/CH- the channel, Up/Down the audio track
+			if key == 'back':
+				self.stop_movie()
+				self.leave_movie()
+			elif key in ('pgup', 'pgdn', 'next', 'prev'):
+				self.step_channel(1 if key in ('pgup', 'next') else -1)
+			elif key in ('up', 'down'):
+				self.step_audio(1 if key == 'up' else -1)
+			return True
 		if key == 'back':
 			self.stop_movie()
 			self.back_to_browser()
@@ -2222,6 +2386,9 @@ class MediaCenter(Gtk.Application):
 		elif self.page == 'browser':
 			r = self.browse_list.get_selected_row()
 			(r or self.browse_list).grab_focus()
+		elif self.page == 'tv':
+			r = self.tv_list.get_selected_row()
+			(r or self.tv_list).grab_focus()
 		else:
 			self.win.set_focus(None)
 
@@ -2237,7 +2404,9 @@ class MediaCenter(Gtk.Application):
 		if method in ('PlayPause', 'Play', 'Pause', 'Stop', 'Next', 'Previous'):
 			self.last_active = time.monotonic()	# the remote's media keys come this way
 			self.wake()
-		if method in ('PlayPause', 'Play', 'Pause'):
+		if method in ('PlayPause', 'Play', 'Pause') and self.channel:
+			pass			# live TV doesn't pause
+		elif method in ('PlayPause', 'Play', 'Pause'):
 			if p.active and (method == 'PlayPause' or (method == 'Play') == p.paused):
 				p.toggle()
 			elif not p.active and method != 'Pause' and self.queue:
@@ -2245,7 +2414,7 @@ class MediaCenter(Gtk.Application):
 		elif method == 'Stop':
 			if self.page == 'movie' or p.video:
 				self.stop_movie()
-				self.back_to_browser()
+				self.leave_movie()
 			else:
 				p.stop()
 		elif method == 'Next':
@@ -2337,6 +2506,14 @@ class MediaCenter(Gtk.Application):
 			self.stop_movie()
 		self.show_home()
 
+	def act_livetv(self):
+		if self.page == 'movie':
+			self.stop_movie()
+		if os.path.exists(DVB_ADAPTER):
+			self.show_tv()
+		else:
+			self.toast('No TV tuner here')
+
 	def act_playpause(self):
 		self.mpris_method('PlayPause', ())
 
@@ -2380,6 +2557,8 @@ class MediaCenter(Gtk.Application):
 			self.show_home()
 
 	def quit_app(self):
+		if self.scan:
+			self.scan.terminate()
 		if getattr(self, 'player', None):
 			self.player.stop()
 		self.set_dpms(True)

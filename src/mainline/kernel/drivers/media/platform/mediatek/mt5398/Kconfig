@@ -32,10 +32,22 @@ config VIDEO_MT5398_VPLANE
 
 config DVB_MT5398_DTD
 	tristate "MediaTek MT5398 internal ATSC demodulator (LG NetCast TVs)"
-	depends on DVB_CORE && I2C && OF
+	depends on DVB_CORE && I2C && OF && HAS_DMA
+	depends on DVB_MT5398_DMX
 	select MEDIA_TUNER_SI2157
 	help
 	  DVB frontend for the MT5398's own ATSC 8VSB demodulator, with the
 	  Silicon Labs Si2158 tuner on SIF bus 3 (si2157). Needs LG's
-	  demodulator firmware as mediatek/mt5398-dtd.bin. Reports lock and
-	  signal; there is no transport stream path yet.
+	  demodulator firmware as mediatek/mt5398-dtd.bin. The transport
+	  stream comes from the SoC's demux, one hardware PID filter per PID
+	  asked for (up to 16), into the usual demux0/dvr0 devices.
+
+config DVB_MT5398_DMX
+	bool "MediaTek MT5398 transport stream demux (LG NetCast TVs)"
+	depends on OF && HAS_IOMEM
+	help
+	  Demux of the MT5398. Switches off the PID filters
+	  LG's system leaves running at the handover, whose DMA would
+	  otherwise keep writing into Linux's memory (the decoder's CMA pool
+	  among it). Built in: that has to happen early at boot. mt5398-dtd
+	  programs its own filters for the transport stream.

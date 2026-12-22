@@ -61,10 +61,10 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | Containers | podman and podman-compose, as root or rootless as `tv`. ARM 32-bit (linux/arm/v7) images only |
 | Backlight | brightness 1-100, and off. Follows the room light (light sensor) |
 | LG remote | an ordinary input device (LG's own remotes only). Power shuts down to standby; three presses within 30 s force it off |
-| Tuner | ATSC: locks channels (DVB adapter 0, MediaTek's demodulator, firmware taken from the TV). No picture yet: the stream doesn't reach Linux |
+| Tuner | ATSC: Live TV in the Media Center (channel scan, MPEG-2 decoded by the TV's hardware); DVB adapter 0 for other tools. MediaTek's demodulator, firmware taken from the TV |
 | Reboot, watchdog | both restart LG's system, which then starts Linux again. The kernel log survives in RAM |
 
-Not working: watching TV (the tuner locks, no stream yet), the HDMI inputs, interlaced video, hardware decoding of codecs other than H.264 and MPEG-2.
+Not working: the HDMI inputs, interlaced video, hardware decoding of codecs other than H.264 and MPEG-2.
 
 ## Using it
 

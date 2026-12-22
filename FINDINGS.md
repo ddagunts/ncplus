@@ -566,10 +566,9 @@ firmware is in the image (no Realtek dongle tried); Broadcom `.hcd` patches aren
 
 ## Tuner
 
-ATSC (8VSB) works up to the demodulator: `mt5398-dtd` registers DVB adapter 0 and locks a channel in 0.3-0.8
-s (six UHF channels from an indoor antenna, Si2158 RSSI about -88 dBm). **The transport stream doesn't reach
-Linux yet**: the demodulator feeds the SoC's demux, which has no driver, so the adapter's demux is software
-and stays empty. Found by tracing LG's driver on the stock system (`src/kmod/nctuner.c`, hooks on the demod,
+ATSC (8VSB) works: `mt5398-dtd` registers DVB adapter 0 (frontend0, demux0, dvr0), locks a channel in 0.3-0.8
+s and passes the transport stream through the SoC's demux, one hardware PID filter per PID asked for. The Media
+Center's Live TV scans (`ncplus-tvscan`) and plays `dvb://` channels with MPEG-2 decoded by `mt5398-vdec`. Found by tracing LG's driver on the stock system (`src/kmod/nctuner.c`, hooks on the demod,
 SIF and GPIO calls; `tools/tunerdecode.py` turns a trace into a replay list), then a userspace prototype.
 
 - **Tuner: Si2158-B (firmware 4.0b8, already running from LG's boot) at 0x60 on SIF bus 3**, the PDWNC
@@ -590,15 +589,41 @@ SIF and GPIO calls; `tools/tunerdecode.py` turns a trace into a replay list), th
   and a 6 MHz IF (0x0706). `si2157` always writes AGC source 0 (nothing locks then, and the wrong value stays
   until LG's next boot resets the tuner) and runs ATSC at 3.25 MHz, so the driver sets both after si2157 and
   tunes again itself. LG's other values (0x0703 = 6, 0x0707 = 0x3394, 0x0709 = 0x11) are already there.
+- **LG leaves the demux (`0xf0017000`) running: 8 PID filters on**, whose per-PID processor keeps writing to
+  LG's buffers; two PES header rings (`0x0df50040`, `0x0df52040`) are inside the vdec CMA pool. PID index table:
+  80 words at `+0xc00`, bit 31 enabled, PID in bits 28:16. `mt5398-dmx` (built in) clears bit 31 of all 80 at
+  early_initcall, before CMA hands its pages out, as LG's `_DMX_SetBypassMode` does.
+- **Transport stream: only through the demux's per-PID processor.** Bypass mode and the capture ring
+  (`+0x5c`..`+0x68`) carry nothing of their own. An entry as LG's `_DMX_SetPid` sets raw TS (type `0x47`):
+  index table word = bit 31 | PID << 16 | `0x4120`; processor entry at `0xf0019000 + 96 * i`: word 0 `0x57`
+  (bit 4 = on), `+0x10` = ~0, ring start/end (last byte) at `+0x14`/`+0x18`, write pointer `+0x20` (the
+  hardware's), read pointer `+0x24` (the host's), a PES header ring at `+0x28`/`+0x2c` (unused for raw TS).
+  Whole packets, wrapping cleanly at the end when the ring is a multiple of 188. It reaches DRAM bank 1 (CMA).
+- **A pending demux interrupt holds the processor**: status `+0x100`, acknowledged by writing back what
+  `+0x140`, `+0x160`, `+0x164`, `+0x180`, `+0x1c0`, `+0x1c4`, `+0x2d4` read (LG's `_DmxIrqHandler`). There is
+  no handler under Linux; `mt5398-dtd` polls every tick (10 ms), acks and feeds the software demux. The
+  framer routing at `+0x08` is not needed.
+- **Status `0x20` can find the firmware busy (`+0x4bc` bit 6 for 50 ms) while it acquires**: reported as
+  no lock rather than an error.
+- Channels: from PSIP's TVCT (PID `0x1ffb`, table `0xc8`; names, numbers, and PIDs in its service location
+  descriptors), PAT and PMT as a fallback; written in DVBv5 format to
+  `~/.config/gstreamer-1.0/dvb-channels.conf`. dvbbasebin takes a file for the old ZAP format if the first line
+  with a colon comes before the first `[group]` line, so the header has none.
+- Reception here is poor: a quarter of the packets carry the transport error indicator after a few seconds,
+  and several locked channels never deliver an intact TVCT.
 - LG also knows Si2156/2176/2178 and LGDT3305/3306 (not fitted). `nctuner` traces are in `tv_dump/tuner/`.
 
 # Next steps
 
 Only ever boot a new kernel on a TV that passes `ncpreflight`.
 
-- Tuner: the transport stream (the SoC demux and its route to memory), then dvbv5 tools and a player;
-  analog (the "ATD" demodulator) and QAM untested.
-- Not working: watching TV (the tuner locks, no stream yet), the HDMI inputs, interlaced video,
+- Tuner: an EPG from PSIP; a full-stream filter (PID 0x2000) if the demux has one; analog (the "ATD"
+  demodulator) and QAM untested. Media Center froze the TV once on starting a channel (not reproduced).
+- Video plane: the 720p mode shows a line of noise along the bottom and a black column on the right
+  (1080p is clean but for slight noise at the bottom); after MPEG-2 sessions the top gets noisy too.
+- To do: the HDMI inputs (shown on the video plane); interlaced decoding (MPEG-2 field pictures and H.264
+  MBAFF/PAFF in mt5398-vdec, then deinterlacing on the path), which most ATSC 1080i channels need.
+- Not working: the HDMI inputs, interlaced video,
   hardware decoding of anything but H.264 and MPEG-2, MPEG-2 field pictures.
 - GPU: no desktop integration (X11, Wayland, GBM, Mesa); an accelerated desktop would have to scan GPU memory
   out directly. Open questions in [docs/sgx544.md](docs/sgx544.md).
