@@ -24,8 +24,13 @@
  * Polled: TRI is short-lived (an 8-byte command takes ~0.8 ms at 100 kHz).
  *
  * More buses on the same master: child nodes with compatible "mediatek,mt5398-sif-bus" and
- * their own "mediatek,sif-bus" (e.g. bus 1, the tuner's) become adapters of their own. All
- * adapters share one lock, since each transfer re-selects the pads.
+ * their own "mediatek,sif-bus" (e.g. bus 1) become adapters of their own. All adapters share
+ * one lock, since each transfer re-selects the pads.
+ *
+ * "mediatek,mt5398-pdwnc-sif" is one of the two masters in the standby block (PDWNC), SIF
+ * buses 3 (0xf00281c0) and 4 (0xf0028160): the same commands, but the data registers follow
+ * CTRL1 at +0x08 and the pads are their own (no pin mux). LG NetCast's Si2158 tuner is on
+ * bus 3 (SIF_V1_GetStruct() of the stock module maps the registers).
  */
 
 #include <linux/bitfield.h>
@@ -53,7 +58,7 @@
 #define  CTRL1_PGLEN		GENMASK(10, 8)	/* bytes - 1 */
 #define  CTRL1_MODE		GENMASK(6, 4)
 #define  CTRL1_TRI		BIT(0)
-#define SIF_D0			0x10
+#define SIF_D0			0x10	/* +0x08 on the PDWNC masters */
 #define SIF_D1			0x14
 
 #define MODE_START		1
@@ -68,7 +73,8 @@
 struct sif {
 	struct device *dev;
 	void __iomem *base;
-	void __iomem *pinmux;		/* CKGEN +0x600, +0x604 */
+	void __iomem *pinmux;		/* CKGEN +0x600, +0x604; NULL on a PDWNC master */
+	unsigned int data;		/* offset of D0 (D1 follows) */
 	struct mutex lock;		/* the master, for all buses */
 	bool atomic;			/* power-off: no sleeping */
 };
@@ -147,7 +153,8 @@ static void sif_setup(struct sif_bus *b)
 	     FIELD_PREP(CTRL0_DEGLITCH, DEGLITCH_LEVEL) |
 	     CTRL0_DEGLITCH_EN | CTRL0_STRETCH | CTRL0_EN;
 	writel(v, s->base + SIF_CTRL0);
-	sif_pinmux(s, b->bus);
+	if (s->pinmux)
+		sif_pinmux(s, b->bus);
 }
 
 static int sif_write(struct sif *s, const u8 *buf, unsigned int len)
@@ -159,8 +166,8 @@ static int sif_write(struct sif *s, const u8 *buf, unsigned int len)
 
 		for (i = 0; i < n; i++)
 			d[i / 4] |= buf[i] << (8 * (i % 4));
-		writel(d[0], s->base + SIF_D0);
-		writel(d[1], s->base + SIF_D1);
+		writel(d[0], s->base + s->data);
+		writel(d[1], s->base + s->data + 4);
 		ack = sif_cmd(s, MODE_WRITE, n);
 		if (ack < 0)
 			return ack;
@@ -182,8 +189,8 @@ static int sif_read(struct sif *s, u8 *buf, unsigned int len)
 		ret = sif_cmd(s, n == len ? MODE_READ_LAST : MODE_READ, n);
 		if (ret < 0)
 			return ret;
-		d[0] = readl(s->base + SIF_D0);
-		d[1] = readl(s->base + SIF_D1);
+		d[0] = readl(s->base + s->data);
+		d[1] = readl(s->base + s->data + 4);
 		for (i = 0; i < n; i++)
 			buf[i] = d[i / 4] >> (8 * (i % 4));
 		buf += n;
@@ -278,8 +285,10 @@ static int sif_add_bus(struct sif *s, struct device_node *np)
 	if (!b)
 		return -ENOMEM;
 	b->s = s;
-	if (of_property_read_u32(np, "mediatek,sif-bus", &b->bus) || b->bus > 2)
-		return dev_err_probe(dev, -EINVAL, "%pOF: mediatek,sif-bus must be 0, 1 or 2\n", np);
+	if (of_property_read_u32(np, "mediatek,sif-bus", &b->bus) ||
+	    (s->pinmux ? b->bus > 2 : b->bus < 3 || b->bus > 4))
+		return dev_err_probe(dev, -EINVAL, "%pOF: mediatek,sif-bus must be %s\n", np,
+				     s->pinmux ? "0, 1 or 2" : "3 or 4");
 	of_property_read_u32(np, "clock-frequency", &hz);
 	b->div = clamp(DIV_ROUND_UP(SIF_REF_HZ, hz ? hz : 1), 2u * DEGLITCH_LEVEL + 2,
 		       (u32)FIELD_MAX(CTRL0_CLK_DIV));
@@ -311,14 +320,23 @@ static int sif_probe(struct platform_device *pdev)
 	s->base = devm_platform_ioremap_resource_byname(pdev, "sif");
 	if (IS_ERR(s->base))
 		return PTR_ERR(s->base);
-	s->pinmux = devm_platform_ioremap_resource_byname(pdev, "pinmux");
-	if (IS_ERR(s->pinmux))
-		return PTR_ERR(s->pinmux);
+	if (of_device_is_compatible(dev->of_node, "mediatek,mt5398-pdwnc-sif")) {
+		s->data = 0x08;
+	} else {
+		s->data = SIF_D0;
+		s->pinmux = devm_platform_ioremap_resource_byname(pdev, "pinmux");
+		if (IS_ERR(s->pinmux))
+			return PTR_ERR(s->pinmux);
+	}
 	platform_set_drvdata(pdev, s);
 
-	dev_info(dev, "as left: ctrl0 %08x ctrl1 %08x pinmux %08x %08x\n",
-		 readl(s->base + SIF_CTRL0), readl(s->base + SIF_CTRL1),
-		 readl(s->pinmux), readl(s->pinmux + 4));
+	if (s->pinmux)
+		dev_info(dev, "as left: ctrl0 %08x ctrl1 %08x pinmux %08x %08x\n",
+			 readl(s->base + SIF_CTRL0), readl(s->base + SIF_CTRL1),
+			 readl(s->pinmux), readl(s->pinmux + 4));
+	else
+		dev_info(dev, "as left: ctrl0 %08x ctrl1 %08x\n",
+			 readl(s->base + SIF_CTRL0), readl(s->base + SIF_CTRL1));
 
 	/* the bus children aren't I2C devices of the controller's own bus */
 	for_each_available_child_of_node(dev->of_node, np)
@@ -342,6 +360,7 @@ static int sif_probe(struct platform_device *pdev)
 
 static const struct of_device_id sif_of_match[] = {
 	{ .compatible = "mediatek,mt5398-sif" },
+	{ .compatible = "mediatek,mt5398-pdwnc-sif" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, sif_of_match);

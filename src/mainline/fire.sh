@@ -223,6 +223,44 @@ if [ ! -s "$PVRLIB/libsrv_um.so" ] && [ -d /mnt/lg/res/lglib ]; then
 	sync
 fi
 
+# The tuner's ATSC demodulator firmware (MediaTek's, 32 KB: ucCodeImage_98 in LG's driver
+# module) for mt5398-dtd: cut out of this TV's module onto the stick once, never shipped by us.
+# The initramfs copies it into Debian's /usr/lib/firmware. od and dd only, by the ELF symbol.
+u32() { od -A n -t u4 -j "$2" -N 4 "$1" | tr -d ' '; }
+u16() { od -A n -t u2 -j "$2" -N 2 "$1" | tr -d ' '; }
+dtd_fw() {	# <LG .ko> <out>
+	ko=$1; shoff=$(u32 "$ko" 32); shnum=$(u16 "$ko" 48); i=0; symoff=
+	while [ "$i" -lt "${shnum:-0}" ]; do
+		sh=$((shoff + i * 40))
+		if [ "$(u32 "$ko" $((sh + 4)))" = 2 ]; then	# SHT_SYMTAB
+			symoff=$(u32 "$ko" $((sh + 16))); symsize=$(u32 "$ko" $((sh + 20)))
+			stroff=$(u32 "$ko" $((shoff + $(u32 "$ko" $((sh + 24))) * 40 + 16)))
+			break
+		fi
+		i=$((i + 1))
+	done
+	[ -n "$symoff" ] || return 1
+	# one Elf32_Sym per line: name value size info|other|shndx
+	od -A n -t u4 -j "$symoff" -N "$symsize" "$ko" | while read -r name value size info; do
+		[ "$size" = 32768 ] || continue
+		[ "$(dd if="$ko" bs=1 skip=$((stroff + name)) count=15 2>/dev/null | tr -d '\0')" = ucCodeImage_98 ] || continue
+		off=$(($(u32 "$ko" $((shoff + (info >> 16) * 40 + 16))) + value))
+		[ $((off % 4)) = 0 ] && dd if="$ko" of="$2" bs=4 skip=$((off / 4)) count=8192 2>/dev/null
+		break
+	done
+	[ "$(wc -c < "$2" 2>/dev/null)" = 32768 ] || { rm -f "$2"; return 1; }
+}
+DTDFW="$K/firmware/mt5398-dtd.bin"
+if [ ! -s "$DTDFW" ] && [ -f /mnt/vendor/dtv_driver_adpt.ko ]; then
+	mkdir -p "$K/firmware"
+	if dtd_fw /mnt/vendor/dtv_driver_adpt.ko "$DTDFW.new" && mv "$DTDFW.new" "$DTDFW"; then
+		hist "tuner: demodulator firmware copied from LG's driver"
+	else
+		hist "tuner: no demodulator firmware found in /mnt/vendor/dtv_driver_adpt.ko"
+	fi
+	sync
+fi
+
 SPLASH=
 FORCED=
 RATELOG=/tmp/ncrate.log

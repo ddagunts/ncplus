@@ -209,8 +209,10 @@ What works
   way). Other codecs are decoded by the CPU: fine for SD.
 
 Not working
-  The tuner, the HDMI inputs, interlaced video, hardware decoding of codecs other than H.264, GPU
-  acceleration of the desktop.
+  Watching TV: the tuner locks ATSC channels (DVB adapter 0, with MediaTek's demodulator firmware, which
+  fire.sh copies from the TV into netcast/mainline/firmware), but the stream doesn't reach Linux yet. The
+  HDMI inputs, interlaced video, hardware decoding of codecs other than H.264, GPU acceleration of the
+  desktop.
 
 GPU test (for developers)
   The PowerVR SGX544 runs under Debian with LG's own OpenGL ES libraries, which fire.sh copies from the TV

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Minimal telnet runner: tv.py 'cmd' [timeout]. Prints command output.
-The TV's address comes from $NETCAST_TV, or from the file tools/.tv-host (one line, not committed)."""
+The TV's address comes from $NETCAST_TV, or from the file tools/.tv-host (one line, not committed);
+the port from $NETCAST_TV_PORT (default 23)."""
 import os, socket, sys, time, re
 
 def tv_host():
@@ -15,7 +16,7 @@ def tv_host():
         sys.exit("tv.py: set NETCAST_TV=<TV IP> or write the IP into tools/.tv-host")
     return h
 
-PORT = 23
+PORT = int(os.environ.get("NETCAST_TV_PORT", "23"))
 IAC, DONT, DO, WONT, WILL, SB, SE = 255, 254, 253, 252, 251, 250, 240
 
 def strip_iac(sock, data):

@@ -341,11 +341,10 @@
 			#size-cells = <0>;
 
 			/*
-			 * SIF bus 1 = the osda2/oscl2 pads (CKGEN +0x604 [1:0] = 1), MediaTek's tuner
-			 * bus: the TV's tuner and demodulator (Si2158/Si2178 and LGDT3305/3306A in
-			 * LG's software). Same master, its own adapter.
+			 * SIF bus 1 = the osda2/oscl2 pads (CKGEN +0x604 [1:0] = 1). Same master, its
+			 * own adapter. LG polls 0x64 and 0x68 here; the tuner is on bus 3.
 			 */
-			tuner_i2c: i2c-bus1 {
+			i2c-bus1 {
 				compatible = "mediatek,mt5398-sif-bus";
 				mediatek,sif-bus = <1>;
 				clock-frequency = <100000>;
@@ -374,6 +373,31 @@
 					compatible = "lg,netcast-micom-light-sensor";
 				};
 			};
+		};
+
+		/*
+		 * SIF bus 3: the first I2C master of the standby block (PDWNC), with pads of its
+		 * own. LG runs it at 380 kHz. The tuner, a Silicon Labs Si2158, is at 0x60 here;
+		 * the mt5398-dtd driver attaches it (si2157).
+		 */
+		tuner_i2c: i2c@f00281c0 {
+			compatible = "mediatek,mt5398-pdwnc-sif";
+			reg = <0xf00281c0 0x10>;
+			reg-names = "sif";
+			mediatek,sif-bus = <3>;
+			clock-frequency = <380000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		/*
+		 * The SoC's own digital demodulator (ATSC 8VSB): a RISC core running MediaTek
+		 * firmware, fed by the Si2158's IF output.
+		 */
+		demod@f002b000 {
+			compatible = "mediatek,mt5398-dtd";
+			reg = <0xf002b000 0x1000>;
+			mediatek,tuner-i2c = <&tuner_i2c>;
 		};
 
 		/*

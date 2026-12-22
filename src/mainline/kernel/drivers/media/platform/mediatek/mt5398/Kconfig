@@ -29,3 +29,13 @@ config VIDEO_MT5398_VPLANE
 	  decoder's own tiles) or the decoder's tiled format. Sets the path
 	  up itself and switches the desktop's OSD plane off while a video
 	  streams.
+
+config DVB_MT5398_DTD
+	tristate "MediaTek MT5398 internal ATSC demodulator (LG NetCast TVs)"
+	depends on DVB_CORE && I2C && OF
+	select MEDIA_TUNER_SI2157
+	help
+	  DVB frontend for the MT5398's own ATSC 8VSB demodulator, with the
+	  Silicon Labs Si2158 tuner on SIF bus 3 (si2157). Needs LG's
+	  demodulator firmware as mediatek/mt5398-dtd.bin. Reports lock and
+	  signal; there is no transport stream path yet.

@@ -366,12 +366,12 @@ The driver keeps the force across recalculations. `src/tools/ncrate.c` makes the
 
 ## SIF I2C
 
-MediaTek's SIF buses 0 (system), 1 (tuner) and 2 (second) share **one master at `0xf0029240`** (CTRL0, CTRL1
+MediaTek's SIF buses 0 (system), 1 and 2 (second) share **one master at `0xf0029240`** (CTRL0, CTRL1
 `+4`, data `+0x10`/`+0x14`); only the pad mux tells them apart, set before every transfer: CKGEN
 `0xf000d600` bits 21:20 and 19:18, `0xf000d604` bits 1:0. Bus 0 (osda0) = `d600[19:18]=1`, bus 1 (osda2) =
 `d604[1:0]=1`, bus 2 (osda1) = `d600[21:20]=2`, the other two selections clear. **LG's U-Boot source has
 `+0x400`/`+0x404` and other bits: wrong for this TV** (corrected from `dtv_driver_adpt.ko`). Buses 3 and 4
-are the PDWNC masters (`0xf00281c0`, `0xf0028160`).
+are the PDWNC masters (`0xf00281c0`, `0xf0028160`; data at `+0x08`/`+0x0c`, no pad mux); the tuner is on 3.
 
 - CTRL0: CLK_DIV bits 27:16 (SCL = 27 MHz / div), deglitch 15:8 + enable bit 5, SCL/SDA state bits 3/2,
   enable bit 1, clock stretching bit 0. Stock: deglitch 3, open drain, stretching, div reduced by 6.
@@ -564,31 +564,41 @@ adapter appears under mainline; a USB dongle works (an Actions 10d7:b012 needs n
 "Request attribute has encountered an unlikely error" from bluetoothd; cause unknown. Realtek `rtl_bt`
 firmware is in the image (no Realtek dongle tried); Broadcom `.hcd` patches aren't in linux-firmware.
 
-## Tuner (nothing tuned yet)
+## Tuner
 
-This TV's digital demodulator is MediaTek's, inside the MT5398, not one of LG's LGDT chips. Mainline has
-drivers for the tuner family (si2157) but none for the demodulator, so tuning needs a new driver built from
-LG's `dtv_driver_adpt.ko`.
+ATSC (8VSB) works up to the demodulator: `mt5398-dtd` registers DVB adapter 0 and locks a channel in 0.3-0.8
+s (six UHF channels from an indoor antenna, Si2158 RSSI about -88 dBm). **The transport stream doesn't reach
+Linux yet**: the demodulator feeds the SoC's demux, which has no driver, so the adapter's demux is software
+and stays empty. Found by tracing LG's driver on the stock system (`src/kmod/nctuner.c`, hooks on the demod,
+SIF and GPIO calls; `tools/tunerdecode.py` turns a trace into a replay list), then a userspace prototype.
 
-- LG's software supports Si2156/2158/2176/2178 tuners and LGDT3305/3306 demodulators, plus a MediaTek path
-  (`TU_NTSC_MTK_*`, `DDI_DEMOD_*`). The tuner address is read from a handle at runtime (`_TU_ProbeDTV`).
-- SIF bus 1 is an adapter of its own (DT node `i2c-bus1`). It answers at **0x60, 0x64, 0x68, 0x70** only
-  (first bytes 00, 00, 01, 00); nothing at 0x0e/0x59, so no LGDT3305/3306A.
-- 0x60 is the Si2157-family address. It ACKs, but `GET_PART_INFO` reads zeros, also after a Si2158
-  `POWER_UP`: CTS never set. It may sit behind the demodulator's I2C bypass (`DTD_TunerBypassI2C` ->
-  `TunerBypassI2C`), or 0x60-0x70 may be something else.
-- The demodulator ("DTD"; "ATD" is analog) is reached through registers, not I2C: `DTD_GetReg` ->
-  `ICtrlBus_RiscDemRead`, base **0xf002b000**. Byte access through a mask word at `+0x4b4` and the word at
-  `reg & ~3`; `+0x4bc` status. A RISC core runs MediaTek firmware (`ICtrlBus_Risc_LoadCode`,
-  `ICtrlBus_Risc_HostWriteCmd`/`HostReadRsp`).
-- The kernel config has the DVB core, si2157, lgdt3305, lgdt3306a and i2c-mux as modules; the lgdt drivers
-  aren't needed here.
+- **Tuner: Si2158-B (firmware 4.0b8, already running from LG's boot) at 0x60 on SIF bus 3**, the PDWNC
+  master at `0xf00281c0` (data at `+0x08`, not `+0x10`; no pad mux), about 380 kHz. Not bus 1: LG polls 0x64
+  and 0x68 there, and 0x60 there is something else. `si2157` drives it warm (no firmware load).
+- **Demodulator ("DTD"), `0xf002b000`, MediaTek's, inside the MT5398.** A RISC core runs a 32 KB firmware
+  (`ucCodeImage_98` in `/mnt/vendor/dtv_driver_adpt.ko`; fire.sh cuts it out onto the stick, the initramfs
+  copies it to `/usr/lib/firmware/mediatek/mt5398-dtd.bin`, never shipped). Byte registers: mask
+  `BIT(16 + (reg & 3))` to `+0x4b4`, then the word at `reg & ~3`. Code port: per 8 bytes `+0x4b4` =
+  `0x8001000a`, words to `+0x4b0`, wait while `+0x4bc` bit 4. Load: reg 0 bit 3 must be set (LG refuses
+  otherwise; stock leaves `0x5d`), then the sequence in `dtd_boot()`; chip ID reg `0xd9` = `0x3e`.
+- Mailbox: 8 bytes to `+0x4c0`/`+0x4c4`, byte 7 the command; `+0x4bc` bit 6 until taken; the reply at
+  `+0x4c8`/`+0x4cc` with the command in byte 7. Bit 10 ("reply ready", LG waits for it) never sets under Linux;
+  the driver takes a changed reply. Status (`0x20`): byte 6 goes 00, 30, 38, 3f; 3f = lock. Tuning is LG's
+  8VSB command list: IF (`0x37`, NCO = -((IF kHz << 16) / 125) / 54), connect, reg `0x93e` = 2, IF, acquire
+  (`0x19`). The firmware searches by itself.
+- **The Si2158 must be set as LG does: `DTV_CONFIG_IF_PORT` (0x0702) = 0x0100** (IF output 1, AGC source 1)
+  and a 6 MHz IF (0x0706). `si2157` always writes AGC source 0 (nothing locks then, and the wrong value stays
+  until LG's next boot resets the tuner) and runs ATSC at 3.25 MHz, so the driver sets both after si2157 and
+  tunes again itself. LG's other values (0x0703 = 6, 0x0707 = 0x3394, 0x0709 = 0x11) are already there.
+- LG also knows Si2156/2176/2178 and LGDT3305/3306 (not fitted). `nctuner` traces are in `tv_dump/tuner/`.
 
 # Next steps
 
 Only ever boot a new kernel on a TV that passes `ncpreflight`.
 
-- Not working: the tuner (needs a driver for MediaTek's demodulator), the HDMI inputs, interlaced video,
+- Tuner: the transport stream (the SoC demux and its route to memory), then dvbv5 tools and a player;
+  analog (the "ATD" demodulator) and QAM untested.
+- Not working: watching TV (the tuner locks, no stream yet), the HDMI inputs, interlaced video,
   hardware decoding of anything but H.264 and MPEG-2, MPEG-2 field pictures.
 - GPU: no desktop integration (X11, Wayland, GBM, Mesa); an accelerated desktop would have to scan GPU memory
   out directly. Open questions in [docs/sgx544.md](docs/sgx544.md).

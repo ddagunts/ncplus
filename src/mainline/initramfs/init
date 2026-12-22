@@ -107,6 +107,12 @@ debian() {
 	say "debian: $ver, $(df -m /newroot | awk 'NR==2 {print $3 " of " $2 " MB used"}')"
 	mkdir -p /newroot/mnt/stick
 	mount --move /stick /newroot/mnt/stick
+	# The tuner's demodulator firmware, which fire.sh cut out of LG's driver (not in the image)
+	fw=/newroot/mnt/stick/netcast/mainline/firmware/mt5398-dtd.bin
+	if [ -s "$fw" ] && [ ! -s /newroot/usr/lib/firmware/mediatek/mt5398-dtd.bin ]; then
+		mkdir -p /newroot/usr/lib/firmware/mediatek &&
+			cp "$fw" /newroot/usr/lib/firmware/mediatek/ && say "debian: tuner firmware installed"
+	fi
 	# Arm the watchdog: open + close without the magic 'V' leaves it running (150 s, from
 	# the DTS). systemd opens it again almost at once (RuntimeWatchdogSec); a boot that
 	# never gets that far resets the TV back to the stock software.
