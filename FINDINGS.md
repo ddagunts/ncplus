@@ -492,6 +492,14 @@ Writes while the path runs do nothing: the regen import (`0xf00231b0` bit 25) la
 Found with a grey frame with a white 2-pixel border: the left line was missing, and the right one sat
 inside the panel (2026-12-22).
 
+A digital channel at the jump leaves more: LG starts on its last input, so once Live TV was the last one,
+fire.sh's boot-time jump (25 s after power-on) found LG showing an HD channel, and every channel then
+played with its lower two thirds garbled, lines out of order, and the sound stopping after a second
+(2026-12-23). 15 deinterlacer and scaler words differed from the value all 16 mainline read-backs agree
+on (`0xf0023714`, `0xf0024210`..`0xf002455c`, `0xf00252dc`, `0xf0025344`); writing those values while a
+channel played fixed the picture at once, and mt5398-vplane now puts them back with the rest (26 words
+after such a jump). `0xf00243ac` and `0xf00245a8` differ too but are read-only (status).
+
 ### HDMI inputs
 
 Media Center lists "HDMI n" for each port: mt5398-vplane's sysfs `hdmi` (0 off, 1.. the port; group video

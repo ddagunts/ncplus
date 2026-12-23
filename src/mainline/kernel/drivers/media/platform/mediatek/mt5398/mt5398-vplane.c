@@ -217,6 +217,10 @@ static const struct vp_mode vp_modes[] = {
  * a small garbled picture in the top left corner (2026-12-02). Each of these had the same value
  * in all 21 earlier read-backs (LG idle and playing at every rate, mainline at 720p and 1080p),
  * so they are only different, and only written to anything new, after a live input.
+ * A digital channel showing at the jump (LG starts on its last input, Live TV, and fire.sh jumps
+ * some 25 s after power-on) also leaves the deinterlacer and the scaler set for it: the lower
+ * two thirds of every channel came out garbled, with lines out of order. Those words, from the
+ * same 16 mainline read-backs, put right while a channel played, fixed it (2026-12-23).
  */
 static const u32 vplane_path_undo_live[][2] = {
 	{ 0xf000d3e0, 0x00000000 },
@@ -225,10 +229,17 @@ static const u32 vplane_path_undo_live[][2] = {
 	{ 0xf00227fc, 0xd0090981 },
 	{ 0xf00231bc, 0x00000000 }, { 0xf00231c0, 0x00000000 },	/* the regen crop LG sets for a live input */
 	{ 0xf00236e4, 0x33643360 },
+	{ 0xf0023714, 0x1cf44b33 },
+	{ 0xf0024210, 0x84442021 }, { 0xf0024220, 0x14140040 },	/* the deinterlacer, for a digital channel */
+	{ 0xf0024408, 0x10003020 }, { 0xf002441c, 0x00100200 }, { 0xf0024420, 0x00140280 },
+	{ 0xf0024430, 0x000600e0 }, { 0xf0024438, 0x00000040 }, { 0xf002443c, 0x00003010 },
+	{ 0xf002445c, 0x20080008 }, { 0xf0024508, 0x0c090090 },
+	{ 0xf0024558, 0x0c802812 }, { 0xf002455c, 0x00008000 },
 	{ 0xf0024510, 0x081d1c04 }, { 0xf0024514, 0x02080802 }, { 0xf0024518, 0x270f0f02 },
 	{ 0xf002451c, 0x00140c04 }, { 0xf0024524, 0x20120e08 }, { 0xf0024580, 0x01d08200 },
 	{ 0xf0024648, 0x22084000 },
-	{ 0xf0025244, 0x07800438 }, { 0xf0025318, 0x00600000 }, { 0xf002531c, 0x00000000 },
+	{ 0xf0025244, 0x07800438 }, { 0xf00252dc, 0x00000000 }, { 0xf0025318, 0x00600000 },
+	{ 0xf002531c, 0x00000000 }, { 0xf0025344, 0x000003ff },
 	{ 0xf0036024, 0xc0000fff }, { 0xf0036148, 0x00000437 }, { 0xf0036414, 0x10f98802 },
 	{ 0xf003647c, 0x00008003 }, { 0xf0036480, 0xc0808000 }, { 0xf0036488, 0x99663300 },
 	{ 0xf003648c, 0x000000cc }, { 0xf0036658, 0x00000001 }, { 0xf0036808, 0x025abc3e },
