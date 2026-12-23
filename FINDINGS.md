@@ -645,8 +645,19 @@ SIF and GPIO calls; `tools/tunerdecode.py` turns a trace into a replay list), th
   480i channel whose pipeline failed (the SD bug below, since fixed). Only a power cycle brings it back.
   Reproduced by hopping channels with `playbin` (8 s each, 9 channels on 6 frequencies): stuck at hop 11,
   and at hop 55 with every command spaced 5 ms apart as LG's driver does (so not that). 200 tunes with
-  the frontend kept open, no playback, never stuck. Each time the firmware had answered a status poll
-  (`+0x4c8` holds its reply) and never took the next one.
+  the frontend kept open, no playback, never stuck. With every command and PID change traced (a debug
+  build), one stall came at the fifth command of a tune, 0.5 ms after the fourth (`37 37 85 11` taken, `30`
+  never), right after the previous player had been killed; the other untraced ones at a status poll. So
+  no one command. Once stuck, the whole range (`0xf002b000`, and `0xf002a000` beside it) stops answering:
+  byte registers read `0x4c`, word reads return the last value written, and writes, LG's own demod reset
+  included (`DTD_ResetDemod`: `+0xe00` = `0x80` then `0x1080`, `+0x4a4`, `+0x0d8`), don't land. LG's driver
+  has no SoC-level reset for it (CKGEN `+0x1c0`-`+0x1cc` only for GCPU, TVE, FVR). Status replies often
+  come later than the driver's 4 ms wait (`i 30` in the trace: every poll while acquiring, about one in
+  six after), so the next command can land while the firmware is still busy with the last; LG waits for
+  each reply. Untested as the cause.
+  Changing channels the way the Media Center does (one playbin, `NULL` then the next channel, 6 s
+  each): stalled at the 88th, with no stop over 2 s. (`gst-launch-1.0` killed with SIGINT sometimes
+  never quits, a test-harness problem only.)
 - **Most channels are interlaced**, here every SD one (480i at 640, 704 and 852 wide; 25.1 is 640x360) and
   the 1080i networks, all coded as frame pictures. The decoder already handled those; what failed was
   `v4l2sink` asking `mt5398-vplane` for `V4L2_FIELD_INTERLACED` ("does not support interleaved
