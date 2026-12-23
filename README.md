@@ -165,6 +165,10 @@ boot). Delete it to forget them.
 A full-screen music and movie player for the remote, started at every boot. Its top menu has the share at
 `/mnt/share` and all of `/mnt`; folders are listed as they are, with nothing scanned.
 
+The TV boots to the Media Center alone, without the Xfce desktop (its own session in lightdm: about 80 MB
+less memory in use, 218 MB against 297 MB). Exit starts the desktop, and logging out of it comes back to the
+Media Center. The Media Center stays loaded while the desktop runs, so Home brings it back at once.
+
 - Arrows and OK choose, Back goes up, Home goes to the top menu. Play on a folder plays its music.
 - Music: OK pauses, left/right seek 10 s, CH+/CH- change the song. Now Playing shows the album art and a
   visualizer; Yellow picks it (Bars, Scope, Mirror, Fire, Cycle, Off). Up shows full-screen visuals that move
@@ -177,9 +181,10 @@ A full-screen music and movie player for the remote, started at every boot. Its 
   damaged, updated every second, also across CH+/CH-, for aiming an antenna. In a movie, Info shows how it
   plays. Info or Back goes back to the picture.
 - Red turns the screen off (any key turns it on). Green is the screen timer (off, 5, 10, 15, 30 minutes).
-- Blue or Exit goes back to the desktop; its desktop icon or Home brings it back.
+- Terminal, in the top menu, opens a terminal over it, for a keyboard; Home comes back from it.
+- Blue or Exit goes to the desktop; its desktop icon or Home brings it back.
 
-In the boot script, `media_center off` stops it starting at boot, `media_folder <name> <path>` adds folders to
+In the boot script, `media_center off` starts the desktop at boot instead, `media_folder <name> <path>` adds folders to
 its top menu, and `media_key <key> <action>` remaps the colour keys, Guide, TV and Favourites (the
 [example](src/mainline/stick/rc.local.example) lists the actions).
 

@@ -2,12 +2,16 @@
 """ncplus-media: the Media Center, a full-screen music and movie player for the TV's remote.
 
 Run it as /usr/local/bin/ncplus-media: that wrapper turns the panel back on however this
-program ends. One copy runs; starting it again (desktop icon, the remote's Home key) brings the
-running one to the front, on its top menu.
+program ends, and brings a running copy to the front over D-Bus without starting Python. One
+copy runs, and stays: Exit hides it, and starting it again (desktop icon, the remote's Home key)
+brings it back at once, on its top menu.
 
     ncplus-media               start, or show the running one
-    ncplus-media --autostart   at login (/etc/xdg/autostart): waits for rc.local's settings
-                               and does nothing if rc.local said "media_center off"
+    ncplus-media --autostart   at an Xfce login (/etc/xdg/autostart): waits for rc.local's
+                               settings and does nothing if rc.local said "media_center off"
+    ncplus-media --session     the Media Center session (media-session): the same wait, then
+                               xfwm4 for the windows, Home from any of them, and on Exit the
+                               Xfce desktop in this X session; logging out of it comes back here
 
 Settings: /run/ncplus-media.conf ($NCPLUS_MEDIA_CONF), written by the media_* helpers that
 rc.local can call (/usr/local/lib/ncplus/rclocal-helpers.sh). One tab-separated setting per line:
@@ -27,20 +31,25 @@ HDMI n: mt5398-vplane shows the input on the video plane itself (its sysfs "hdmi
 group video through a udev rule), the desktop off; Back leaves. No sound from HDMI yet.
 
 Keys are matched by X key code (evdev code + 8), the remote's keymap being lg-micom-ir.c.
-The panel's volume plugin grabs the media keys (Play, ...) and sends them to MPRIS players,
-so the player is also on D-Bus as org.mpris.MediaPlayer2.ncplus_media.
+On the Xfce desktop the panel's volume plugin grabs the media keys (Play, ...) and sends them
+to MPRIS players, so the player is also on D-Bus as org.mpris.MediaPlayer2.ncplus_media; in
+the Media Center session, without the panel, they come to our window.
 """
 import colorsys
 import ctypes
 import fcntl
+import hashlib
 import math
 import urllib.parse
 import os
 import random
 import re
+import shutil
+import signal
 import struct
 import subprocess
 import sys
+import threading
 import time
 import warnings
 
@@ -62,6 +71,11 @@ try:
 	from gi.repository import GstTag  # noqa: E402	(language names of audio tracks)
 except (ValueError, ImportError):
 	GstTag = None
+try:
+	gi.require_version('Keybinder', '3.0')
+	from gi.repository import Keybinder  # noqa: E402	(Home from any window, in our session)
+except (ValueError, ImportError):
+	Keybinder = None
 
 CONF = os.environ.get('NCPLUS_MEDIA_CONF', '/run/ncplus-media.conf')
 RCLOCAL = '/mnt/stick/rc.local'
@@ -71,13 +85,19 @@ STATE = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/
 		     'ncplus', 'media-state')
 SCREEN_TIMES = [0, 5, 10, 15, 30]	# screen timer choices, minutes without a key (0: off)
 PEEK = 30			# a dark screen lights for this many seconds when the song changes
-LOG = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'),
-		   'ncplus', 'media.log')
+CACHE = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'ncplus')
+LOG = os.path.join(CACHE, 'media.log')
+ART_DIR = os.path.join(CACHE, 'art')	# album art at ART px, so a share's 3000 px JPEG is read once
+ART_KEEP = 400			# pictures kept there, the most recently used
+LISTINGS_KEPT = 32		# folders whose listing is kept, so Back shows the folder at once
+TERMINAL = ['xfce4-terminal', '--maximize', '--font=DejaVu Sans Mono 16']	# read from the sofa
 ART = 440			# album art, pixels square
 IMAGE_EXT = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'}
 ART_NAMES = ('cover', 'folder', 'front', 'albumart', 'album')	# preferred, in this order
 SPECTRUM_BANDS = 256		# the spectrum element's bands, grouped into VIZ_BARS
 VIZ_INTERVAL = 50		# ms between spectrum updates
+VIZ_SHARE = 0.5			# of the main thread the visualizers' drawing may take: the rest
+				# is for the keys (each frame waits until its cost has passed again)
 VIZ_STYLES = [('bars', 'Bars'), ('scope', 'Scope'), ('mirror', 'Mirror'), ('fire', 'Fire')]
 VIZ_CHOICES = [v for v, _ in VIZ_STYLES] + ['cycle', 'off']	# what Yellow steps through
 VIZ_NAMES = dict(VIZ_STYLES, cycle='Cycle', off='Off')
@@ -246,6 +266,56 @@ def pixbuf_from_file(path, size=ART):
 		return None
 
 
+def art_for(folder):
+	"""The album art of a folder, at ART px; in a thread (it reads the share). A picture once
+	scaled is kept in ART_DIR, by its path, size and time, so the next time reads ~40 KB of
+	the stick rather than the share's original (often a few MB)."""
+	f = folder_art(folder)
+	if not f:
+		return None
+	try:
+		st = os.stat(f)
+	except OSError:
+		return None
+	key = hashlib.sha1(os.fsencode(f) + b'\0%d\0%d' % (st.st_size, st.st_mtime_ns)).hexdigest()
+	kept = os.path.join(ART_DIR, key)	# JPEG, or PNG for a picture with transparency
+	if os.path.exists(kept):
+		try:
+			pb = GdkPixbuf.Pixbuf.new_from_file(kept)
+			os.utime(kept)		# recently used: pruned last
+			return pb
+		except (GLib.Error, OSError):
+			pass
+	pb = pixbuf_from_file(f)
+	if pb:
+		try:
+			os.makedirs(ART_DIR, exist_ok=True)
+			tmp = '%s.%d.tmp' % (kept, threading.get_ident())
+			if pb.get_has_alpha():
+				pb.savev(tmp, 'png', ['compression'], ['1'])
+			else:
+				pb.savev(tmp, 'jpeg', ['quality'], ['92'])
+			os.replace(tmp, kept)
+		except (GLib.Error, OSError) as e:
+			log('album art cache:', e)
+	return pb
+
+
+def prune_art():
+	"""ART_DIR down to its ART_KEEP most recently used pictures (in a thread, at start)."""
+	try:
+		with os.scandir(ART_DIR) as it:
+			files = [(e.stat().st_mtime, e.path) for e in it if e.is_file()]
+	except OSError:
+		return
+	files.sort(reverse=True)
+	for _, path in files[ART_KEEP:]:
+		try:
+			os.unlink(path)
+		except OSError:
+			pass
+
+
 def pixbuf_from_sample(sample, size=ART):
 	"""A picture in the file's tags (GStreamer image sample)."""
 	try:
@@ -312,6 +382,20 @@ class ArtView(Gtk.DrawingArea):
 		return False
 
 
+class Budgeted:
+	"""A drawing that takes at most VIZ_SHARE of the main thread, whatever the CPU makes of
+	it: after a frame that took t, the next waits until t / VIZ_SHARE since that one began.
+	Sound that comes meanwhile only moves the levels; the keys get the time between."""
+	next_frame = 0.0
+
+	def request_draw(self):
+		if time.perf_counter() >= self.next_frame:
+			self.queue_draw()
+
+	def spent(self, t0):
+		self.next_frame = t0 + (time.perf_counter() - t0) / VIZ_SHARE
+
+
 def log_edges(n, lo=1, hi=SPECTRUM_BANDS * 0.8):
 	"""n log-spaced groups of the spectrum's bands (~ 86 Hz .. 17 kHz at 44.1 kHz), at least
 	one band each."""
@@ -337,7 +421,7 @@ def fire_palette(n=64):
 	return pal
 
 
-class Visualizer(Gtk.DrawingArea):
+class Visualizer(Budgeted, Gtk.DrawingArea):
 	"""Music visualizers in the WinAmp manner, from GStreamer's spectrum element
 	(SPECTRUM_BANDS linear bands, grouped log-spaced) and the sound itself (set_wave):
 	    bars    rainbow spectrum bars with falling peaks, bass on the left
@@ -397,7 +481,7 @@ class Visualizer(Gtk.DrawingArea):
 				self.peaks[i] = max(self.levels[i], self.peaks[i] - 0.02)
 			if self.style == 'fire':
 				self.fire_column()
-		self.queue_draw()
+		self.request_draw()
 
 	def set_wave(self, wave):
 		"""Samples of the sound playing now, -1 .. 1."""
@@ -405,8 +489,10 @@ class Visualizer(Gtk.DrawingArea):
 			self.wave = wave
 
 	def on_draw(self, w, cr):
+		t0 = time.perf_counter()
 		a = self.get_allocation()
 		getattr(self, 'draw_' + self.style)(cr, a.width, a.height, time.monotonic())
+		self.spent(t0)
 		return False
 
 	def draw_bars(self, cr, w, h, now):
@@ -500,7 +586,7 @@ class Visualizer(Gtk.DrawingArea):
 		cr.fill()
 
 
-class FullViz(Gtk.DrawingArea):
+class FullViz(Budgeted, Gtk.DrawingArea):
 	"""The full-screen visuals, in the manner of WinAmp's AVS and MilkDrop: each frame is drawn
 	at FULL_W x FULL_H, on top of the last frame zoomed, turned and faded a little (the trails
 	and tunnels come from that), and X scales it up to the screen. feed() takes the sound and
@@ -575,7 +661,7 @@ class FullViz(Gtk.DrawingArea):
 			self.beat = True	# until a frame shows it
 		self.bass_avg = self.bass_avg * 0.92 + energy * 0.08
 		self.fresh = True
-		self.queue_draw()
+		self.request_draw()
 
 	def clear(self):
 		for s in (self.front, self.back):
@@ -770,6 +856,7 @@ class FullViz(Gtk.DrawingArea):
 			cr.stroke()
 
 	def on_draw(self, w, cr):
+		t0 = time.perf_counter()
 		now = time.monotonic()
 		if self.fresh:
 			dt = min(0.15, now - self.drawn_at) if self.drawn_at else VIZ_INTERVAL / 1000
@@ -792,6 +879,7 @@ class FullViz(Gtk.DrawingArea):
 			alpha = min(1.0, self.song_until - now)
 			self.text(cr, self.song[0], 60, a.height - 110, 52, alpha)
 			self.text(cr, self.song[1], 60, a.height - 50, 36, alpha * 0.8)
+		self.spent(t0)
 		return False
 
 	@staticmethod
@@ -969,6 +1057,7 @@ class Player:
 		self.art_sample = None		# a picture in the tags
 		self.xid = None			# the movie page's X window, for a sink that wants one
 		self.spectrum_gen = 0		# bumped at a stop or pause: drops the bars still waiting
+		self.spectrum = None		# the spectrum element (posts only while a visualizer shows)
 		self.want_wave = False		# the scope is showing: pass the sound's samples on
 		self.segment = None		# of the sound at the spectrum element, for running times
 		self.wave_fmt = None		# (array type code, scale to -1..1, bytes, channels)
@@ -1046,7 +1135,8 @@ class Player:
 		spec.set_property('bands', SPECTRUM_BANDS)
 		spec.set_property('interval', VIZ_INTERVAL * Gst.MSECOND)
 		spec.set_property('threshold', -80)
-		spec.set_property('post-messages', True)
+		spec.set_property('post-messages', self.app.spectrum_wanted())
+		self.spectrum = spec
 		caps.set_property('caps', Gst.Caps.from_string(
 			'audio/x-raw, format=(string){ S16LE, F32LE }, layout=(string)interleaved'))
 		b = Gst.Bin.new('visualizer-input')
@@ -1453,6 +1543,161 @@ def row_box(icon, text, dim=None, faint=False):
 	return row
 
 
+def running_here(pid, name):
+	"""pid is a live (not a zombie) program called name on our X display."""
+	try:
+		with open('/proc/%d/stat' % pid) as f:
+			stat = f.read()		# pid (comm) state ...
+		comm = stat[stat.index('(') + 1:stat.rindex(')')]
+		state = stat[stat.rindex(')') + 1:].split()[0]
+		if comm != name or state in ('Z', 'X'):
+			return False
+		with open('/proc/%d/environ' % pid, 'rb') as f:
+			env = f.read().split(b'\0')
+	except (OSError, IndexError):
+		return False
+
+	def display(d):			# :0 and :0.0 (its screen 0) are the same display
+		return re.sub(rb'\.\d+$', b'', d)
+	ours = display(os.fsencode(os.environ.get('DISPLAY', '')))
+	return any(e.startswith(b'DISPLAY=') and display(e[8:]) == ours for e in env)
+
+
+def own_processes(name):
+	"""The pids of this user's programs called name, on our X display."""
+	uid = os.getuid()
+	for d in os.listdir('/proc'):
+		if not d.isdigit():
+			continue
+		try:
+			if os.stat('/proc/' + d).st_uid != uid:
+				continue
+		except OSError:
+			continue
+		if running_here(int(d), name):
+			yield int(d)
+
+
+def own_process(name):
+	return next(own_processes(name), None)
+
+
+class Session:
+	"""The Media Center session (media-session runs us with --session), without the desktop:
+	xfwm4 alone, so our window is full screen and what we open (Terminal) gets a frame and
+	the focus, and the remote's Home taken for the whole screen (Keybinder: Xfce's shortcuts
+	don't run here), so it comes back from any window. Exit starts the Xfce desktop in this X
+	session (startxfce4; our xfwm4 makes way for its own). When that ends (Log Out), our
+	xfwm4 and the Media Center come back."""
+
+	def __init__(self, app):
+		self.app = app
+		self.wm = None			# our xfwm4 (Popen)
+		self.desktop = None		# startxfce4 (Popen), or the pid of an xfce4-session found
+		self.home_bound = False
+		if Keybinder:
+			Keybinder.init()
+		pid = own_process('xfce4-session')	# restarted after a crash, under the desktop
+		if pid:
+			self.desktop = pid
+		else:
+			self.start_wm()
+			self.bind_home(True)
+
+	def start_wm(self):
+		try:			# --replace: an xfwm4 left by a copy of ours that crashed
+			self.wm = subprocess.Popen(['xfwm4', '--replace', '--compositor=off'],
+						   stdin=subprocess.DEVNULL)
+		except OSError as e:
+			log('xfwm4:', e)
+
+	def stop_wm(self):
+		if self.wm is None:
+			return
+		self.wm.terminate()
+		try:
+			self.wm.wait(timeout=5)
+		except subprocess.TimeoutExpired:
+			self.wm.kill()
+			self.wm.wait()
+		self.wm = None
+
+	def bind_home(self, on):
+		if Keybinder is None or on == self.home_bound:
+			return
+		if on:
+			self.home_bound = Keybinder.bind('XF86HomePage', lambda *a: self.app.home_from_anywhere(
+				Keybinder.get_current_event_time()))
+			if not self.home_bound:
+				log("Home: can't take the key for the whole screen")
+		else:
+			Keybinder.unbind('XF86HomePage')	# keybinder_unbind_all, as GI names it
+			self.home_bound = False
+
+	def desktop_running(self):
+		d = self.desktop
+		if d is None:
+			return False
+		if isinstance(d, int):
+			return running_here(d, 'xfce4-session')
+		return d.poll() is None
+
+	def start_desktop(self):
+		"""Exit: the Xfce desktop, with the session's environment, but it won't start another
+		Media Center at its login (NCPLUS_MEDIA_RESIDENT: the wrapper's --autostart leaves)."""
+		if self.desktop_running():
+			return True
+		self.bind_home(False)		# Xfce's own shortcut has it then
+		self.stop_wm()
+		env = dict(os.environ, NCPLUS_MEDIA_RESIDENT='1')
+		env.pop('NCPLUS_SESSION', None)
+		env.setdefault('XDG_CURRENT_DESKTOP', 'XFCE')
+		try:
+			self.desktop = subprocess.Popen(['startxfce4'], env=env, stdin=subprocess.DEVNULL)
+		except OSError as e:
+			log('startxfce4:', e)
+			self.desktop = None
+			self.start_wm()
+			self.bind_home(True)
+			return False
+		log('desktop started')
+		return True
+
+	def check(self):
+		"""Once a second (tick): the desktop has ended (Log Out): back to the Media Center."""
+		if self.desktop is None or self.desktop_running():
+			return
+		self.desktop = None
+		log('desktop ended')
+		self.start_wm()
+		self.bind_home(True)
+		self.app.bring_back()
+		threading.Thread(target=self.after_desktop, daemon=True).start()	# not in Home's way
+
+	# what Xfce started that outlives its Log Out (~30 MB on the TV), and that a fresh
+	# Media Center session doesn't run: its autostart programs, and the user services D-Bus
+	# started for the desktop (they start again on demand)
+	DESKTOP_LEFTOVERS = ('blueman-applet', 'blueman-tray')
+	DESKTOP_SERVICES = ('thunar.service', 'xfce4-notifyd.service', 'obex.service')
+
+	def after_desktop(self):
+		for name in self.DESKTOP_LEFTOVERS:
+			for pid in own_processes(name):
+				try:
+					os.kill(pid, signal.SIGTERM)
+				except OSError:
+					pass
+		try:
+			subprocess.run(['systemctl', '--user', 'stop', *self.DESKTOP_SERVICES],
+				       timeout=15, check=False, stdin=subprocess.DEVNULL)
+		except (OSError, subprocess.SubprocessError) as e:
+			log('systemctl:', e)
+
+	def stop(self):
+		self.bind_home(False)
+		self.stop_wm()
+
+
 class MediaCenter(Gtk.Application):
 
 	def __init__(self):
@@ -1465,7 +1710,13 @@ class MediaCenter(Gtk.Application):
 		self.last_active = time.monotonic()	# the last key, for the screen timer
 		self.state = load_state()
 		self.art_cache = {}		# folder -> its picture (pixbuf or None)
+		self.art_pending = set()	# folders whose picture a thread is getting
 		self.art_from_tags = False
+		self.listings = {}		# folder -> (dirs, files), the last LISTINGS_KEPT listed
+		self.listing = 0		# bumped by each listing started and each page change
+		self.children = []		# programs we started (Terminal, ...): reaped by tick
+		self.session = None		# Session, in the Media Center session (--session)
+		self.hidden = False		# Exit: the window is hidden, we stay for the next Home
 		self.movie_t0 = 0		# when the movie started, for the no-picture check
 		self.movie_checked = False
 		self.dpms_off = False
@@ -1496,7 +1747,10 @@ class MediaCenter(Gtk.Application):
 	def do_command_line(self, cl):
 		args = cl.get_arguments()[1:]
 		if self.win is None:
-			self.autostarted = '--autostart' in args
+			self.autostarted = '--autostart' in args or '--session' in args
+			if '--session' in args:
+				self.session = Session(self)	# xfwm4 first, so it is up when we show
+			threading.Thread(target=prune_art, daemon=True).start()
 			self.build()
 			self.player = Player(self)
 			self.mpris = Mpris(self)
@@ -1509,12 +1763,36 @@ class MediaCenter(Gtk.Application):
 			if self.autostarted:
 				GLib.timeout_add_seconds(2, self.watch_conf, time.monotonic() + 120)
 		else:
-			self.win.present()
-			self.wake()
-			if self.page == 'movie':
-				self.stop_movie()
-			self.show_home()
+			self.bring_back()
 		return EXIT_REMOTE if cl.get_is_remote() else 0
+
+	def do_activate(self):
+		"""org.freedesktop.Application.Activate: the wrapper's quick way to show us (gdbus)."""
+		if self.win is not None:
+			self.bring_back()
+
+	def bring_back(self):
+		"""Home, the desktop icon, or the desktop ended: the window back, on its top menu."""
+		self.hidden = False
+		self.win.present()
+		self.wake()
+		if self.page == 'movie':
+			self.stop_movie()
+		self.show_home()
+
+	def home_from_anywhere(self, when):
+		"""Home, taken for the whole screen (Session): as in our window, and from another
+		(Terminal) back to ours."""
+		self.touched = True
+		self.last_active = time.monotonic()
+		self.win.present_with_time(when)
+		if self.hidden:
+			self.bring_back()
+		elif self.dark:
+			self.wake()
+		else:
+			self.peek_until = 0
+			self.home_key()
 
 	def watch_conf(self, until):
 		"""rc.local may get to "media_center off" only after this started: honour it, unless
@@ -1552,7 +1830,7 @@ class MediaCenter(Gtk.Application):
 			win.set_decorated(False)
 			win.fullscreen()
 		win.connect('key-press-event', self.on_key)
-		win.connect('delete-event', lambda *a: (self.quit_app(), True)[1])
+		win.connect('delete-event', lambda *a: (self.leave(), True)[1])
 
 		# The window takes the screen's size, whatever its content asks for: no text can widen it
 		guard = Gtk.ScrolledWindow()
@@ -1836,7 +2114,7 @@ class MediaCenter(Gtk.Application):
 		row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=48)
 		row.set_halign(Gtk.Align.CENTER)
 		self.confirm_yes = Gtk.Button(label='Exit')
-		self.confirm_yes.connect('clicked', lambda b: self.quit_app())
+		self.confirm_yes.connect('clicked', lambda b: self.leave())
 		self.confirm_no = Gtk.Button(label='Cancel')
 		self.confirm_no.connect('clicked', lambda b: self.cancel_confirm())
 		row.pack_start(self.confirm_yes, False, False, 0)
@@ -1849,11 +2127,13 @@ class MediaCenter(Gtk.Application):
 	def set_page(self, name):
 		if self.hdmi and name != 'hdmi':
 			self.set_hdmi(0)
+		self.listing += 1		# a folder still being listed won't take over now
 		self.page = name
 		self.fullviz.hide()
 		self.paint_direct(False)
 		self.stack.set_visible_child_name(name)
 		self.bar.set_visible(name != 'confirm')
+		self.update_spectrum()
 
 	def fill(self, lb, rows, focus_index=0):
 		for child in lb.get_children():
@@ -1884,6 +2164,9 @@ class MediaCenter(Gtk.Application):
 		for name, path in self.conf['folders']:
 			rows.append(row_box('▸', name, path))
 			self.home_items.append(('folder', (name, path)))
+		if shutil.which(TERMINAL[0]):
+			rows.append(row_box('⌨', 'Terminal', 'for a keyboard  ·  Home comes back here'))
+			self.home_items.append(('terminal', None))
 		rows.append(row_box('↩', 'Exit to desktop'))
 		self.home_items.append(('exit', None))
 		focus = 0
@@ -1906,8 +2189,21 @@ class MediaCenter(Gtk.Application):
 		elif what == 'folder':
 			self.root = data
 			self.open_folder(data[1])
+		elif what == 'terminal':
+			self.open_terminal()
 		elif what == 'exit':
 			self.ask_exit()
+
+	def open_terminal(self):
+		"""A terminal window over ours (maximized: the window manager's frame shows how to
+		close it); we stay behind it, and Home comes back."""
+		env = dict(os.environ)
+		env.pop('NCPLUS_SESSION', None)
+		try:
+			self.children.append(subprocess.Popen(TERMINAL, cwd=os.path.expanduser('~'), env=env,
+							      stdin=subprocess.DEVNULL, start_new_session=True))
+		except OSError as e:
+			self.toast("Can't start the terminal: %s" % (e.strerror or e))
 
 	def list_folder(self, path):
 		dirs, files = [], []
@@ -1924,12 +2220,67 @@ class MediaCenter(Gtk.Application):
 					pass
 		return sorted(dirs, key=natural_key), sorted(files, key=natural_key)
 
-	def open_folder(self, path, focus_name=None):
-		try:
-			dirs, files = self.list_folder(path)
-		except OSError as e:
-			self.toast("Can't open %s: %s" % (path, e.strerror or e))
+	def list_async(self, path, done, failed=None, quiet=False):
+		"""done(dirs, files) with the folder's listing, made in a thread: a share can take
+		seconds to answer, and the remote's keys would wait for it. failed(error) if it can't
+		be read (default: say so). A page change before it comes (a key) drops it; after half a
+		second without it, a toast says that it is coming, unless quiet."""
+		self.listing += 1
+		n = self.listing
+		path = os.path.normpath(path)
+		wait = [None]			# the toast_id of "Opening ..."
+
+		def finish(res):
+			if wait[0] is not None and wait[0] == self.toast_id:
+				self.toast_label.hide()
+			if not isinstance(res, OSError):	# kept even if dropped: Back may want it
+				self.listings.pop(path, None)
+				self.listings[path] = res
+				while len(self.listings) > LISTINGS_KEPT:
+					self.listings.pop(next(iter(self.listings)))
+			if n != self.listing:
+				return False
+			if not isinstance(res, OSError):
+				done(*res)
+			elif failed:
+				failed(res)
+			elif not quiet:
+				self.toast("Can't open %s: %s" % (path, res.strerror or res))
 			return False
+
+		def work():
+			try:
+				res = self.list_folder(path)
+			except OSError as e:
+				res = e
+			GLib.idle_add(finish, res)
+
+		def slow():
+			if n == self.listing:
+				self.toast('Opening %s ...' % os.path.basename(path), 60, quiet=True)
+				wait[0] = self.toast_id
+			return False
+		threading.Thread(target=work, daemon=True).start()
+		if not quiet:
+			GLib.timeout_add(500, slow)
+
+	def open_folder(self, path, focus_name=None, failed=None):
+		"""The folder's page: from the listing we have at once (and again if it changed by
+		the time a fresh one comes), else when list_async brings it."""
+		path = os.path.normpath(path)
+		kept = self.listings.get(path)
+		if kept is None:
+			self.list_async(path, lambda d, f: self.show_folder(path, d, f, focus_name), failed)
+			return
+
+		def fresh(dirs, files):
+			if (dirs, files) != kept and self.page == 'browser' and self.cwd == path:
+				it = self.browse_focused()
+				self.show_folder(path, dirs, files, it[1] if it else None)
+		self.show_folder(path, *kept, focus_name)
+		self.list_async(path, fresh, failed=lambda e: None, quiet=True)
+
+	def show_folder(self, path, dirs, files, focus_name=None):
 		self.cwd = path
 		self.browse_items = [('dir', d) for d in dirs] + [(kind_of(f) or 'other', f) for f in files]
 		icons = {'dir': '▸', 'audio': '♪', 'video': '▶', 'other': ''}
@@ -1947,7 +2298,6 @@ class MediaCenter(Gtk.Application):
 		idx = next((i for i, (_, n) in enumerate(self.browse_items) if n == focus_name), 0)
 		self.set_page('browser')
 		self.fill(self.browse_list, rows, idx)
-		return True
 
 	def where_text(self, path):
 		"""A folder as "Music  /  Album": from the top-menu entry it was opened from."""
@@ -1993,13 +2343,13 @@ class MediaCenter(Gtk.Application):
 			self.show_home()
 		else:
 			parent, name = os.path.split(os.path.normpath(self.cwd))
-			if not self.open_folder(parent, name):
-				self.show_home()
+			self.open_folder(parent, name, failed=lambda e: self.show_home())
 
 	def back_to_browser(self):
-		if self.cwd and self.open_folder(self.cwd):
-			return
-		self.show_home()
+		if self.cwd:
+			self.open_folder(self.cwd, failed=lambda e: self.show_home())
+		else:
+			self.show_home()
 
 	def leave_movie(self):
 		"""After a movie or a channel: back to the folder, or to the channel list."""
@@ -2159,11 +2509,14 @@ class MediaCenter(Gtk.Application):
 	# ---- music ------------------------------------------------------------------------------
 
 	def play_music(self, folder, start_name=None):
-		try:
-			_, files = self.list_folder(folder)
-		except OSError as e:
-			self.toast("Can't open %s: %s" % (folder, e.strerror or e))
-			return
+		folder = os.path.normpath(folder)
+		kept = self.listings.get(folder)
+		if kept:
+			self.start_music(folder, kept[1], start_name)
+		else:
+			self.list_async(folder, lambda d, f: self.start_music(folder, f, start_name))
+
+	def start_music(self, folder, files, start_name):
 		self.queue = [os.path.join(folder, f) for f in files if kind_of(f) == 'audio']
 		if not self.queue:
 			self.toast('No music in this folder')
@@ -2183,11 +2536,7 @@ class MediaCenter(Gtk.Application):
 			self.toast("Can't play %s" % os.path.basename(path))
 		self.np_detail.set_text(ui(path))
 		self.art_from_tags = False
-		folder = os.path.dirname(path)
-		if folder not in self.art_cache:
-			f = folder_art(folder)
-			self.art_cache[folder] = pixbuf_from_file(f) if f else None
-		self.art.set(self.art_cache[folder])
+		self.show_art(os.path.dirname(path))
 		self.viz.clear()
 		if self.page == 'visual':
 			self.announce_song()
@@ -2197,6 +2546,26 @@ class MediaCenter(Gtk.Application):
 			self.peek()
 			if self.page in ('home', 'browser'):
 				self.show_playing()
+
+	def show_art(self, folder):
+		"""The folder's picture: at once if we have it, else from a thread (art_for), unless
+		the tags brought one first or the song moved to another folder meanwhile."""
+		if folder in self.art_cache:
+			self.art.set(self.art_cache[folder])
+			return
+		self.art.set(None)
+		if folder in self.art_pending:
+			return
+		self.art_pending.add(folder)
+
+		def got(pb):
+			self.art_pending.discard(folder)
+			self.art_cache[folder] = pb
+			if (not self.art_from_tags and 0 <= self.track < len(self.queue) and
+			    os.path.dirname(self.queue[self.track]) == folder):
+				self.art.set(pb)
+			return False
+		threading.Thread(target=lambda: GLib.idle_add(got, art_for(folder)), daemon=True).start()
 
 	def step_track(self, d):
 		if not self.queue or self.player.video:
@@ -2403,6 +2772,19 @@ class MediaCenter(Gtk.Application):
 			self.mpris.changed()
 			self.refresh_playing()
 
+	def spectrum_wanted(self):
+		"""A visualizer shows: each spectrum message is 256 numbers parsed here, 20 times a
+		second, for nothing on the other pages, with the screen dark or the window hidden."""
+		return (not self.hidden and not self.dark and
+			(self.page == 'visual' or (self.page == 'playing' and self.state['visualizer'] != 'off')))
+
+	def update_spectrum(self):
+		spec = getattr(getattr(self, 'player', None), 'spectrum', None)
+		if spec is not None:
+			on = self.spectrum_wanted()
+			if spec.get_property('post-messages') != on:
+				spec.set_property('post-messages', on)
+
 	def on_spectrum(self, mags):
 		if self.dark or self.player.paused:
 			return
@@ -2432,6 +2814,7 @@ class MediaCenter(Gtk.Application):
 		self.announce_song()
 		self.paint_direct(True)
 		self.fullviz.show()
+		self.update_spectrum()
 
 	def paint_direct(self, on):
 		"""While the full-screen visuals cover the window, each of their frames is all GTK
@@ -2460,6 +2843,7 @@ class MediaCenter(Gtk.Application):
 
 	def apply_visualizer(self):
 		v = self.state['visualizer']
+		self.update_spectrum()
 		if v == 'off':
 			self.viz.hide()		# on_spectrum stops the scope's samples
 			return
@@ -2482,6 +2866,12 @@ class MediaCenter(Gtk.Application):
 			self.announce_song()		# the title from the tags, which come after the start
 
 	def tick(self):
+		self.children = [c for c in self.children if c.poll() is None]
+		if self.session:
+			self.session.check()
+		self.update_spectrum()
+		if self.hidden:
+			return True
 		now = time.monotonic()
 		minutes = self.state['screen_timer']
 		if self.peek_until:
@@ -2526,11 +2916,7 @@ class MediaCenter(Gtk.Application):
 			self.focus_page()
 			return True
 		if key == 'home':
-			if self.page == 'movie':
-				self.stop_movie()
-			if self.page == 'hdmi':
-				self.set_dpms(True)
-			self.show_home()
+			self.home_key()
 			return True
 		if key == 'exit':
 			self.ask_exit()
@@ -2551,6 +2937,13 @@ class MediaCenter(Gtk.Application):
 			return True
 		handler = getattr(self, 'key_' + self.page)
 		return bool(handler(key, in_bar))
+
+	def home_key(self):
+		if self.page == 'movie':
+			self.stop_movie()
+		if self.page == 'hdmi':
+			self.set_dpms(True)
+		self.show_home()
 
 	def key_home(self, key, in_bar):
 		if key == 'back' and not in_bar:
@@ -2703,7 +3096,7 @@ class MediaCenter(Gtk.Application):
 		elif method == 'Seek' and params:
 			p.seek(params[0] / 1e6)
 		elif method == 'Raise':
-			self.win.present()
+			self.bring_back()
 		elif method == 'Quit':
 			self.quit_app()
 		self.mpris.changed()
@@ -2800,6 +3193,7 @@ class MediaCenter(Gtk.Application):
 		self.peek_until = 0
 		if not self.dark and self.backlight.set(False):
 			self.dark = True
+			self.update_spectrum()
 		return self.dark
 
 	def wake(self):
@@ -2807,12 +3201,14 @@ class MediaCenter(Gtk.Application):
 		if self.dark:
 			self.backlight.set(True)
 			self.dark = False
+			self.update_spectrum()
 
 	def peek(self):
 		"""Light a dark screen for PEEK seconds."""
 		if self.dark and self.backlight.set(True):
 			self.dark = False
 			self.peek_until = time.monotonic() + PEEK
+			self.update_spectrum()
 
 	def ask_exit(self):
 		if self.page == 'confirm':
@@ -2835,20 +3231,46 @@ class MediaCenter(Gtk.Application):
 		else:
 			self.show_home()
 
-	def quit_app(self):
+	def stop_all(self):
 		if self.scan:
 			self.scan.terminate()
 		if self.hdmi:
 			self.set_hdmi(0)
 		if getattr(self, 'player', None):
 			self.player.stop()
+			self.mpris.changed()
 		self.set_dpms(True)
 		self.wake()
+
+	def leave(self):
+		"""Exit: what plays stops and the window hides, but we stay, so that Home brings us
+		back at once (Python and GTK take seconds to start on the TV). In our own session the
+		desktop starts."""
+		self.stop_all()
+		self.show_home()		# where Home comes back to; and the spectrum stops
+		self.hidden = True
+		self.win.hide()
+		self.update_spectrum()
+		if self.session:
+			try:
+				ok = self.session.start_desktop()
+			except Exception as e:	# noqa: BLE001	a hidden window and nothing else: a black TV
+				log('desktop:', e)
+				ok = False
+			if not ok:
+				self.bring_back()
+				self.toast("Can't start the desktop")
+
+	def quit_app(self):
+		self.stop_all()
+		if self.session:
+			self.session.stop()
 		self.quit()
 
-	def toast(self, text, seconds=4):
+	def toast(self, text, seconds=4, quiet=False):
 		text = ui(text)
-		log(text)
+		if not quiet:
+			log(text)
 		self.toast_label.set_text(text)
 		self.toast_label.show()
 		self.toast_id += 1
@@ -2868,9 +3290,9 @@ def wait_for_rclocal():
 
 
 def main():
-	if '--autostart' in sys.argv[1:]:
+	if '--autostart' in sys.argv[1:] or '--session' in sys.argv[1:]:
 		wait_for_rclocal()
-		if not load_conf()['autostart']:
+		if not load_conf()['autostart']:	# --session: media-session starts Xfce then
 			log('media_center off in rc.local: not starting')
 			return 0
 	Gst.init(None)

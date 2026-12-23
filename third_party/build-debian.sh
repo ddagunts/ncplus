@@ -18,7 +18,8 @@
 # made on the TV at first start. Root has no password: the panel's tty1 autologins (USB keyboard).
 #
 # Desktop: Xfce on Xorg (modesetting on the mt5398_osd KMS driver, CPU rendering), lightdm
-# logs user tv (no password, passwordless sudo) in on vt7. Firefox ESR, swap on zram.
+# logs user tv (no password, passwordless sudo) in on vt7, to the Media Center session (the
+# Media Center and xfwm4 only; its Exit starts Xfce). Firefox ESR, swap on zram.
 # Video: Parole/GStreamer decode H.264 in hardware (mt5398-vdec) and show it full screen on
 # the video plane (mt5398-vplane) through the netcastsink plugin (src/mainline/gst).
 #
@@ -84,8 +85,10 @@ PKGS=(
 	gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-pulseaudio gstreamer1.0-x
 	parole
 	# the Media Center (ncplus-media: Python, GTK 3, GStreamer); gvfs keeps the metadata
-	# that marks its desktop icons trusted, and gio (libglib2.0-bin) writes it
+	# that marks its desktop icons trusted, and gio (libglib2.0-bin) writes it; Keybinder
+	# takes the remote's Home for the whole screen in its own session (no Xfce shortcuts there)
 	python3-gi gir1.2-gtk-3.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gvfs libglib2.0-bin
+	gir1.2-keybinder-3.0
 	# Bluetooth keyboards: the kernel's modules (bluetooth, btusb, hidp, uhid) go to
 	# /usr/lib/modules from build-mainline.sh's out/modules; blueman = pairing from the panel.
 	# blueman-mechanism is disabled below: D-Bus starts it on first use, instead of 45 s of
@@ -153,6 +156,7 @@ mmdebstrap --mode=unshare --variant=minbase --architectures=armhf,armel \
 	--customize-hook="upload '$OUT/authorized_keys' /root/.ssh/authorized_keys" \
 	--customize-hook='chown -R root:root "$1/root/.ssh" && chmod 700 "$1/root/.ssh" && chmod 600 "$1/root/.ssh/authorized_keys"' \
 	--customize-hook="cd \"\$1\" && chown root:root . $OVL_PATHS && chmod go-w . $OVL_PATHS" \
+	--customize-hook='find "$1/usr/local" -name __pycache__ -prune -exec rm -rf {} + && chroot "$1" python3 -m compileall -q /usr/local/lib/ncplus' \
 	--customize-hook='chroot "$1" dpkg-divert --local --rename --divert /usr/share/backgrounds/xfce/xfce-x.svg.debian --add /usr/share/backgrounds/xfce/xfce-x.svg && cp "$1/usr/share/backgrounds/xfce/xfce-cp-dark.svg" "$1/usr/share/backgrounds/xfce/xfce-x.svg"' \
 	--customize-hook="upload '$TOP/src/mainline/debian/panel-volume.sh' /tmp/panel-volume.sh" \
 	--customize-hook='sh "$1/tmp/panel-volume.sh" "$1/etc/xdg/xfce4/panel/default.xml" && rm "$1/tmp/panel-volume.sh"' \

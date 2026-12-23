@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Media Center
+Comment=The Media Center alone, for the remote; its Exit opens the Xfce desktop
+Exec=/usr/local/lib/ncplus/media-session
+Type=Application
+DesktopNames=XFCE

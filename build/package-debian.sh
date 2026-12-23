@@ -188,8 +188,8 @@ Updating
   installed or saved in the old one.
 
 Using Debian
-  - Xfce logs in as "tv" (no password, sudo without one). Ctrl+Alt+F1 is a root console, Ctrl+Alt+F7 the
-    desktop. A file netcast/mainline/console on the stick gives a text console only.
+  - "tv" is logged in (no password, sudo without one) to the Media Center; its Exit starts the Xfce
+    desktop. Ctrl+Alt+F1 is a root console, Ctrl+Alt+F7 the screen again. A file netcast/mainline/console on the stick gives a text console only.
   - SSH: ssh root@<the TV's address>, with a key from authorized_keys. "tv" can't log in over SSH until you
     give it a password ("sudo passwd tv"); make it a strong one.
   - apt works as on any Debian system. The image is 3 GB (FAT32 caps files at 4 GB), ~1.3 GB of it free.
@@ -198,7 +198,8 @@ Using Debian
   - Containers: podman and podman-compose, as root or as tv. Images for linux/arm/v7 only.
   - LG's own remote (not other brands'): arrows, OK = Enter, Back = Esc, Vol, Mute, CH +/- = Page Up/Down,
     colours = F1-F4. Power shuts Debian down to standby; three presses within 30 s force it off.
-  - The Media Center (music and movies, for the remote) starts at boot; Blue goes to the desktop.
+  - The Media Center (music and movies, for the remote) starts at boot, without the desktop; Blue or Exit
+    starts the desktop, Home comes back. Terminal in its top menu opens a terminal (for a keyboard).
   - Back to LG's system: "sudo reboot" (~1 min), which starts Linux again unless the stick has noautostart.
 
 What works

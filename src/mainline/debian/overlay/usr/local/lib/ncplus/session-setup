@@ -4,7 +4,7 @@
 #   - "Media Center" and "Check for Updates" icons on the desktop, marked trusted (Xfce asks
 #     about "untrusted launchers" otherwise: it trusts an executable one whose checksum it has
 #     in the GVFS metadata)
-#   - the remote's Home key (XF86HomePage) opens the Media Center
+#   - the remote's Home key (HomePage) opens the Media Center
 # What was done is listed in ~/.config/ncplus/session-setup.
 state=$HOME/.config/ncplus/session-setup
 desk=$HOME/Desktop
@@ -34,10 +34,14 @@ for app in ncplus-media netcast-update-check; do
 	done
 done
 
-if ! done_ 'key Home'; then
-	p=/commands/custom/XF86HomePage
-	xfconf-query -c xfce4-keyboard-shortcuts -p "$p" -s ncplus-media 2>/dev/null ||
-		xfconf-query -c xfce4-keyboard-shortcuts -p "$p" -n -t string -s ncplus-media &&
-		mark 'key Home'
+# Xfce names the key HomePage, and binds it by default to the web browser: an entry of ours
+# under its other name (XF86HomePage, as before) is the same key, and the browser won.
+if ! done_ 'key HomePage'; then
+	c=xfce4-keyboard-shortcuts p=/commands/custom/HomePage
+	[ "$(xfconf-query -c $c -p /commands/custom/XF86HomePage 2>/dev/null)" = ncplus-media ] &&
+		xfconf-query -c $c -p /commands/custom/XF86HomePage -r
+	xfconf-query -c $c -p "$p" -s ncplus-media 2>/dev/null ||
+		xfconf-query -c $c -p "$p" -n -t string -s ncplus-media &&
+		mark 'key HomePage'
 fi
 exit 0

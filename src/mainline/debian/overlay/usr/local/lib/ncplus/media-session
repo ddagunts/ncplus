@@ -1,0 +1,30 @@
+#!/bin/sh
+# media-session: lightdm's "Media Center" session (/usr/share/xsessions/ncplus-media.desktop),
+# the one tv logs in to at boot. The Media Center alone, without the desktop (Xfce's panel,
+# desktop, settings daemon, Bluetooth applet and the rest: ~80 MB less on the TV, 218 MB used
+# against 297 MB): it starts xfwm4 for its window and for the terminals it opens. Its Exit
+# starts Xfce in this same session, and logging out of Xfce comes back to the Media Center
+# (ncplus-media --session, media.py's Session).
+#
+# Xfce instead: if rc.local says "media_center off", or if the Media Center fails three
+# times within a minute each (the TV shows a desktop then, rather than black).
+export NCPLUS_SESSION=media
+fails=0
+while :; do
+	t0=$(cut -d. -f1 /proc/uptime)
+	/usr/local/bin/ncplus-media --session
+	rc=$?
+	[ "$rc" = 0 ] && break
+	echo "media-session: the Media Center ended with $rc" >&2
+	if [ $(($(cut -d. -f1 /proc/uptime) - t0)) -lt 60 ]; then
+		fails=$((fails + 1))
+	else
+		fails=1
+	fi
+	[ "$fails" -ge 3 ] && break
+	sleep 2
+done
+unset NCPLUS_SESSION
+pkill -u "$(id -u)" -x xfwm4		# one a crashed Media Center left: Xfce starts its own
+export XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-XFCE}
+exec startxfce4
