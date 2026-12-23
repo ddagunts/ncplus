@@ -71,6 +71,15 @@
 #define DTD_CTRL	0x000	/* RISC control/state */
 #define DTD_CHIP	0x0d9	/* bits 7:5 = 1 */
 
+/*
+ * The demodulator's analog front end (the IF ADC), in the analog block at 0xf0061000 (reg 1).
+ * LG powers it up when it first shows Live TV and leaves it on: until then, as after a power-on
+ * straight into an HDMI input, these bits are set, the demodulator gets no IF and its AGC runs
+ * to the top (status byte 0 climbs to 0xf0) without a carrier. Cleared, as LG leaves them.
+ */
+#define AFE_ADC0	0x400	/* bit 0 set: off (0x00aaa883 off, 0x00aaa882 on) */
+#define AFE_ADC1	0x500	/* bits 2:1 set: off (0x106 off, 0x100 on) */
+
 /* demux (mediatek,demux) */
 #define DMX_PID(i)	(0xc00 + 4 * (i))	/* PID index table */
 #define  PID_ENABLE	BIT(31)
@@ -122,6 +131,7 @@ struct dtd_pid {
 struct dtd {
 	struct device *dev;
 	void __iomem *base;
+	void __iomem *afe;		/* the analog block, or NULL */
 	struct mutex lock;		/* the registers and the mailbox */
 	bool booted;
 
@@ -286,6 +296,23 @@ static int dtd_boot(struct dtd *d, const struct firmware *fw)
 	return 0;
 }
 
+/* Under lock: the analog front end on, if LG hasn't left it on. */
+static void dtd_afe_on(struct dtd *d)
+{
+	u32 a0, a1;
+
+	if (!d->afe)
+		return;
+	a0 = readl(d->afe + AFE_ADC0);
+	a1 = readl(d->afe + AFE_ADC1);
+	if (!(a0 & BIT(0)) && !(a1 & GENMASK(2, 1)))
+		return;
+	writel(a0 & ~BIT(0), d->afe + AFE_ADC0);
+	writel(a1 & ~GENMASK(2, 1), d->afe + AFE_ADC1);
+	usleep_range(1000, 2000);
+	dev_info(d->dev, "analog front end on (LG left it off: %08x %08x)\n", a0, a1);
+}
+
 static int dtd_init(struct dvb_frontend *fe)
 {
 	struct dtd *d = fe->demodulator_priv;
@@ -293,6 +320,7 @@ static int dtd_init(struct dvb_frontend *fe)
 	int ret;
 
 	mutex_lock(&d->lock);
+	dtd_afe_on(d);
 	if (d->booted) {
 		mutex_unlock(&d->lock);
 		return 0;
@@ -678,6 +706,11 @@ static int dtd_probe(struct platform_device *pdev)
 	d->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(d->base))
 		return PTR_ERR(d->base);
+	d->afe = devm_platform_ioremap_resource(pdev, 1);
+	if (IS_ERR(d->afe)) {
+		dev_warn(dev, "no analog block (reg 1): Live TV only after LG has shown it\n");
+		d->afe = NULL;
+	}
 
 	np = of_parse_phandle(dev->of_node, "mediatek,demux", 0);
 	if (!np)

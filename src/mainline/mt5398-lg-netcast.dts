@@ -392,11 +392,13 @@
 
 		/*
 		 * The SoC's own digital demodulator (ATSC 8VSB): a RISC core running MediaTek
-		 * firmware, fed by the Si2158's IF output.
+		 * firmware, fed by the Si2158's IF output. The second range is the analog block,
+		 * where the driver powers up the demodulator's IF ADC (LG only does when it shows
+		 * Live TV).
 		 */
 		demod@f002b000 {
 			compatible = "mediatek,mt5398-dtd";
-			reg = <0xf002b000 0x1000>;
+			reg = <0xf002b000 0x1000>, <0xf0061000 0x1000>;
 			mediatek,tuner-i2c = <&tuner_i2c>;
 			mediatek,demux = <&demux>;
 		};

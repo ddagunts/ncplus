@@ -33,6 +33,10 @@
 # press the remote's HOME key (nckey, in ../tools) and wait 8 s; whether that opens HOME or
 # goes back to the live input, the input then plays. NETCAST_HOME=0 skips it.
 #
+# Tuner: LG sets the tuner path up only when it first plays the antenna input after power-on.
+# If it hasn't yet (its front-end power-down bit is still set), both modes first press the TV
+# key and wait 10 s, so Live TV locks under Linux. NETCAST_TVKEY=0 skips it.
+#
 # fire-history.log (next to this script) gets a line per step, synced at once: after a TV
 # that froze, it shows how far fire.sh got. nckexec starts the watchdog at the point of no
 # return, so a hang after that resets the TV into LG's software in about 2.5 min; the next
@@ -299,6 +303,22 @@ dac0() {
 	v=$("$MEMSCAN" -r 0xf0005204 4 2>/dev/null | od -A n -t u4 | tr -d ' ')
 	[ -n "$v" ] && echo $((v & 7)) || echo "?"
 }
+
+# Live TV for the tuner: LG sets the demodulator and its analog front end up only when it first
+# plays the antenna input after power-on (the front end's power-down bit, 0xf0061400 bit 0, is
+# still set until then). mt5398-dtd powers the front end up itself, but only reaches a full lock
+# after LG's own setup, so on a start straight into another input LG is switched to Live TV for
+# a few seconds (the TV key). NETCAST_TVKEY=0 skips it.
+afe_off() {
+	[ -n "$MEMSCAN" ] || return 1
+	v=$("$MEMSCAN" -r 0xf0061400 4 2>/dev/null | od -A n -t u4 | tr -d ' ')
+	[ -n "$v" ] && [ $((v & 1)) = 1 ]
+}
+if [ "${NETCAST_TVKEY:-1}" != 0 ] && [ -n "$NCKEY" ] && afe_off; then
+	"$NCKEY" 377 > /dev/null 2>&1	# KEY_TV
+	sleep 10
+	afe_off && hist "TV key: LG's tuner front end still off" || hist "TV key: LG set its tuner up"
+fi
 
 # HOME (or back to the live input): LG then plays the current input on its audio decoders
 if [ "${NETCAST_HOME:-1}" != 0 ] && [ -n "$NCKEY" ]; then

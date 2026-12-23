@@ -622,6 +622,25 @@ SIF and GPIO calls; `tools/tunerdecode.py` turns a trace into a replay list), th
   the driver takes a changed reply. Status (`0x20`): byte 6 goes 00, 30, 38, 3f; 3f = lock. Tuning is LG's
   8VSB command list: IF (`0x37`, NCO = -((IF kHz << 16) / 125) / 54), connect, reg `0x93e` = 2, IF, acquire
   (`0x19`). The firmware searches by itself.
+- Signal figures: `si2157` reads the RF level (TUNER_STATUS, dBm) every 2 s into the DVBv5 stats
+  (`DTV_STAT_SIGNAL_STRENGTH`), which a read-only frontend open can ask for beside dvbsrc. The status reply's
+  bytes 0-5 (levels and counters, LG says) aren't decoded, so no CNR or BER yet. The Media Center's Info
+  counts the transport error bit in the packets dvbsrc reads instead. The video plane's sysfs `desktop`
+  shows the OSD over a playing video for that page.
+- **LG sets the tuner path up only when it first plays the antenna input after power-on**, and keeps
+  it. A jump after a power-on straight into HDMI left a demodulator that never locked, under 7.3.9 and 7.4
+  alike. Part of it: the analog front end (IF ADC) is powered down until then, bit 0 of `0xf0061400`
+  (`0x00aaa883` off, `...882` on) and bits 2:1 of `0xf0061500` (`0x106` off, `0x100` on); with it off the
+  AGC climbs to the top (status byte 0 up to `0xf0`) without a carrier. `mt5398-dtd` powers it up (DT
+  reg 1), which brings carrier and brief locks (lock byte up to `0x3e`), not a steady lock. Not the rest:
+  Si2158 `0x0707`/`0x0709` (set to LG's values, no change), its GPIOs (already as LG sets them), the pin
+  mux at `0xf000d600`, the demod's byte registers `0x060-0x08f` (`0x0f` cold, `0` after), the PDWNC and
+  `0xf002f000` words that differ (status: writes don't stick), `0xf000d0c0`/`d0cc` (a clock meter). So
+  `fire.sh` switches LG to Live TV with the TV key (377) for 10 s when the front end is still off; after
+  that, a steady lock and 41 channels in a scan. Reading the demod's byte registers in bulk (`0x000-0x49f`
+  or beyond, through the lane mask) stalls its firmware (status `+0x4bc` = `0x3c8`): reload the driver.
+- Unsolved: after a jump with LG *playing* Live TV, the firmware once refused every command (`+0x4bc` bit 6
+  stuck, CTRL read back `0x5d` after the load) even after a driver reload. Seen once.
 - **The Si2158 must be set as LG does: `DTV_CONFIG_IF_PORT` (0x0702) = 0x0100** (IF output 1, AGC source 1)
   and a 6 MHz IF (0x0706). `si2157` always writes AGC source 0 (nothing locks then, and the wrong value stays
   until LG's next boot resets the tuner) and runs ATSC at 3.25 MHz, so the driver sets both after si2157 and

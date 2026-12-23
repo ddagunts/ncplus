@@ -31,11 +31,14 @@ The panel's volume plugin grabs the media keys (Play, ...) and sends them to MPR
 so the player is also on D-Bus as org.mpris.MediaPlayer2.ncplus_media.
 """
 import colorsys
+import ctypes
+import fcntl
 import math
 import urllib.parse
 import os
 import random
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -89,7 +92,8 @@ SCOPE_FRAMES = 576		# samples across the scope (13 ms at 44.1 kHz), every other 
 NO_PICTURE_AFTER = 8		# s of movie with no frame shown: say why and stop
 TVSCAN = os.environ.get('NCPLUS_TVSCAN', '/usr/local/lib/ncplus/tvscan.py')
 DVB_ADAPTER = '/dev/dvb/adapter0'
-VPLANE_SYSFS = '/sys/bus/platform/drivers/mt5398-vplane'	# its device's hdmi, hdmi_ports
+VPLANE_SYSFS = '/sys/bus/platform/drivers/mt5398-vplane'	# its device's hdmi, hdmi_ports, desktop
+FRONTEND = '/dev/dvb/adapter0/frontend0'
 TV_CHANNELS = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),
 			   'gstreamer-1.0', 'dvb-channels.conf')	# tvscan.py's list, dvbbasebin's file
 EXIT_REMOTE = 3		# a second copy handed over to the running one: the wrapper leaves things be
@@ -158,6 +162,8 @@ list row:focus .other { color: #ffffff; }
 .np-state { font-size: 32px; color: #e0b03a; font-weight: bold; }
 .np-detail { font-size: 22px; color: #8b949e; }
 .mv-status { font-size: 28px; color: #9aa4ae; padding: 8px 0; }
+.details { background-color: #0d1117; }
+.sig { font-size: 36px; color: #e6edf3; }
 .hint { font-size: 26px; color: #8b949e; }
 progressbar trough { min-height: 14px; border-radius: 7px; background-color: #30363d; border: none; }
 progressbar progress { min-height: 14px; border-radius: 7px; background-color: #2f81f7; border: none; }
@@ -968,6 +974,9 @@ class Player:
 		self.wave_fmt = None		# (array type code, scale to -1..1, bytes, channels)
 		self.wave_next = 0		# running time of the next samples to pass on
 		self.audio_chosen = False	# this file's audio track was picked (by language or a key)
+		self.count_ts = False		# Live TV's signal page: count the packets dvbsrc reads
+		self.ts = [0, 0]		# packets, and those marked damaged (streaming thread)
+		self.pb.connect('source-setup', self.on_source_setup)
 		# streaming thread: the file's audio tracks are known, or one more was found
 		self.pb.connect('audio-changed', lambda pb: GLib.idle_add(self.app.on_audio_changed))
 		bus = self.pb.get_bus()
@@ -1001,6 +1010,24 @@ class Player:
 			self.active = False
 			return False
 		return True
+
+	def on_source_setup(self, pb, src):
+		"""A channel's dvbbasebin: a probe on its dvbsrc, for the signal page."""
+		f = src.get_factory()
+		if not f or f.get_name() != 'dvbbasebin':
+			return
+		for e in gst_iter(src.iterate_elements()):
+			ef = e.get_factory()
+			if ef and ef.get_name() == 'dvbsrc':
+				e.get_static_pad('src').add_probe(Gst.PadProbeType.BUFFER, self.on_ts_probe)
+
+	def on_ts_probe(self, pad, info):
+		if self.count_ts:
+			buf = info.get_buffer()
+			n, bad = ts_errors(buf.extract_dup(0, buf.get_size()))
+			self.ts[0] += n
+			self.ts[1] += bad
+		return Gst.PadProbeReturn.OK
 
 	def stop(self):
 		self.pb.set_state(Gst.State.NULL)
@@ -1331,6 +1358,59 @@ class Mpris:
 			log('MPRIS:', e.message)
 
 
+TS_HIGH = bytes(range(0x80, 0x100))
+
+
+def ts_errors(d):
+	"""(packets, packets the demodulator marked damaged) in a run of 188-byte transport stream
+	packets: the transport error bit is the top bit of each packet's second byte."""
+	off = d.find(b'\x47')
+	while 0 <= off and off + 188 < len(d) and d[off + 188] != 0x47:
+		off = d.find(b'\x47', off + 1)
+	if off < 0:
+		return 0, 0
+	n = (len(d) - off) // 188
+	second = d[off + 1:off + n * 188:188]
+	return n, n - len(second.translate(None, TS_HIGH))
+
+
+class Frontend:
+	"""The tuner's figures, read beside dvbsrc (which has the frontend open to tune; a reader
+	may only ask): lock, and the RF level the si2157 driver reads from the tuner every 2 s
+	(DVBv5 DTV_STAT_SIGNAL_STRENGTH, in dBm)."""
+	FE_READ_STATUS = (2 << 30) | (4 << 16) | (ord('o') << 8) | 69
+	FE_HAS_LOCK = 0x10
+	DTV_STAT_SIGNAL_STRENGTH = 62
+	FE_SCALE_DECIBEL = 1
+	# struct dtv_property (packed): cmd, reserved[3], a union of 48 bytes and a pointer, result
+	PROP = 16 + 48 + ctypes.sizeof(ctypes.c_void_p) + 4
+
+	def __init__(self):
+		self.fd = os.open(FRONTEND, os.O_RDONLY | os.O_NONBLOCK)
+		self.prop = ctypes.create_string_buffer(self.PROP)
+		size = struct.calcsize('IP')		# struct dtv_properties: num, props
+		self.FE_GET_PROPERTY = (2 << 30) | (size << 16) | (ord('o') << 8) | 83
+
+	def close(self):
+		os.close(self.fd)
+
+	def locked(self):
+		buf = bytearray(4)
+		fcntl.ioctl(self.fd, self.FE_READ_STATUS, buf)
+		return bool(int.from_bytes(buf, 'little') & self.FE_HAS_LOCK)
+
+	def strength(self):
+		"""The RF level in dBm, or None if the tuner hasn't measured it."""
+		ctypes.memset(self.prop, 0, self.PROP)
+		struct.pack_into('<I', self.prop, 0, self.DTV_STAT_SIGNAL_STRENGTH)
+		arg = bytearray(struct.pack('IP', 1, ctypes.addressof(self.prop)))
+		fcntl.ioctl(self.fd, self.FE_GET_PROPERTY, arg)
+		raw = self.prop.raw
+		if raw[16] < 1 or raw[17] != self.FE_SCALE_DECIBEL:	# stats len, stat[0].scale
+			return None
+		return struct.unpack_from('<q', raw, 18)[0] / 1000
+
+
 def hdmi_attr(name):
 	"""The path of the video plane's sysfs attribute @name, or None."""
 	try:
@@ -1396,6 +1476,10 @@ class MediaCenter(Gtk.Application):
 		self.movie = None
 		self.channel = None		# Live TV: the channel playing
 		self.hdmi = 0			# the HDMI input shown, from 1
+		self.details_on = False		# Info in a movie: the desktop over it, with details
+		self.frontend = None		# ... and on a channel, the tuner's figures (Frontend)
+		self.ts_seen = []		# ... and (packets, damaged) a second, the last few
+		self.ts_last = [0, 0]		# the packet counts at the last refresh
 		self.was_live = False		# what stop_movie() stopped was a channel
 		self.scan = None		# Live TV: the running channel scan (Popen)
 		self.scan_status = ''
@@ -1614,7 +1698,10 @@ class MediaCenter(Gtk.Application):
 		self.video_area = Gtk.DrawingArea()
 		self.video_area.set_vexpand(True)
 		self.video_area.connect('draw', lambda w, cr: (cr.set_source_rgb(0, 0, 0), cr.paint(), False)[2])
-		box.pack_start(self.video_area, True, True, 0)
+		overlay = Gtk.Overlay()
+		overlay.add(self.video_area)
+		overlay.add_overlay(self.build_details())
+		box.pack_start(overlay, True, True, 0)
 		row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=32)
 		row.set_halign(Gtk.Align.CENTER)
 		self.mv_title = self.label('mv-status')
@@ -1624,6 +1711,111 @@ class MediaCenter(Gtk.Application):
 			row.pack_start(w, False, False, 0)
 		box.pack_start(row, False, False, 0)
 		return box
+
+	def build_details(self):
+		"""Info in a movie: shown on the desktop, which the video plane switches on over the
+		picture for it (sysfs "desktop"); the picture and sound go on underneath."""
+		ev = Gtk.EventBox()
+		ev.get_style_context().add_class('details')
+		ev.set_no_show_all(True)
+		box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
+		box.set_valign(Gtk.Align.CENTER)
+		box.set_halign(Gtk.Align.CENTER)
+		box.set_size_request(1100, -1)
+		self.det_title = self.label('np-title')
+		self.det_lock = self.label('np-state')
+		self.det_strength = self.label('sig')
+		self.det_strength_bar = Gtk.ProgressBar()
+		self.det_errors = self.label('sig', wrap=True)
+		self.det_stream = self.label('np-detail', wrap=True)
+		self.det_stream.set_lines(4)
+		self.det_hint = self.label('hint')
+		self.det_signal = (self.det_lock, self.det_strength, self.det_strength_bar, self.det_errors)
+		for w in (self.det_title, self.det_lock, self.det_strength, self.det_strength_bar,
+			  self.det_errors, self.det_stream, self.det_hint):
+			box.pack_start(w, False, False, 0)
+		self.det_stream.set_margin_top(20)
+		ev.add(box)
+		self.details = ev
+		self.det_box = box
+		return ev
+
+	def set_details(self, on):
+		"""Info in a movie or on a channel: the page of details over the picture, or off."""
+		p = hdmi_attr('desktop')
+		try:
+			with open(p, 'w') as f:
+				f.write('1\n' if on else '0\n')
+		except (TypeError, OSError) as e:
+			log('desktop %d:' % on, e)
+			if on:
+				return
+		self.details_on = on
+		self.player.count_ts = on and self.channel is not None
+		self.ts_seen = []
+		if self.frontend:
+			self.frontend.close()
+			self.frontend = None
+		if not on:
+			self.details.hide()
+			return
+		if self.channel:
+			try:
+				self.frontend = Frontend()
+			except OSError as e:
+				log('frontend:', e)
+		live = self.channel is not None
+		self.det_hint.set_text('Info or Back: the picture    CH+ CH−: the next channel' if live
+				       else 'Info, OK or Back: the picture')
+		self.ts_last = list(self.player.ts)
+		self.refresh_details()
+		self.det_box.show_all()		# the EventBox is no-show-all: show_all() on it does nothing
+		self.details.show()
+		for w in self.det_signal:
+			w.set_visible(live)
+
+	def refresh_details(self):
+		"""Every second while the details show."""
+		p = hdmi_attr('desktop')
+		try:			# a new stream (CH+/CH-) starts with the desktop off again
+			with open(p) as f:
+				off = f.read().strip() == '0'
+			if off and self.player.active:
+				with open(p, 'w') as f:
+					f.write('1\n')
+		except (TypeError, OSError):
+			pass
+		self.det_title.set_text(self.channel or os.path.basename(self.movie or ''))
+		self.det_stream.set_text(self.describe(self.player.report()))
+		if not self.channel:
+			return
+		fe = self.frontend
+		try:
+			locked = fe.locked() if fe else None
+			dbm = fe.strength() if fe else None
+		except OSError as e:
+			log('frontend:', e)
+			locked = dbm = None
+		self.det_lock.set_text('Locked' if locked else 'No lock' if locked is not None else '')
+		if dbm is None:
+			self.det_strength.set_text('Signal strength: not measured')
+			self.det_strength_bar.set_fraction(0)
+		else:
+			# the si2157 driver's own scale for the old API: -100 dBm empty, -20 dBm full
+			self.det_strength.set_text('Signal strength  %.0f dBm' % dbm)
+			self.det_strength_bar.set_fraction(min(max((dbm + 100) / 80, 0), 1))
+		now = list(self.player.ts)
+		self.ts_seen = (self.ts_seen + [(now[0] - self.ts_last[0], now[1] - self.ts_last[1])])[-3:]
+		self.ts_last = now
+		n = sum(a for a, _ in self.ts_seen)
+		bad = sum(b for _, b in self.ts_seen)
+		if not n:
+			self.det_errors.set_text('No packets arriving')
+		elif not bad:
+			self.det_errors.set_text('No damaged packets')
+		else:
+			self.det_errors.set_text('Damaged packets  %.1f %%  (%d of %d, last %d s)' % (
+				100 * bad / n, bad, n, len(self.ts_seen)))
 
 	def video_xid(self):
 		if GdkX11 is None:
@@ -2152,6 +2344,8 @@ class MediaCenter(Gtk.Application):
 				LOG.replace(os.path.expanduser('~'), '~')), seconds=12)
 
 	def stop_movie(self):
+		if self.details_on:
+			self.set_details(False)
 		if self.player.active and self.player.video:
 			log('movie stopped: %s' % self.describe(self.player.report()))
 		self.player.stop()
@@ -2303,6 +2497,8 @@ class MediaCenter(Gtk.Application):
 		elif self.page == 'movie':
 			self.refresh_movie()
 			self.check_movie()
+			if self.details_on:
+				self.refresh_details()
 		return True
 
 	def tick_clock(self):
@@ -2345,7 +2541,7 @@ class MediaCenter(Gtk.Application):
 			elif self.page == 'visual':
 				self.announce_song()
 			elif self.page == 'movie' and self.player.active:
-				self.toast(self.describe(self.player.report()), seconds=8)
+				self.set_details(not self.details_on)
 			return True
 		if key in ('pause', 'playpause') or (key == 'play' and self.page in ('playing', 'visual', 'movie')):
 			self.mpris_method('PlayPause' if key != 'pause' else 'Pause', ())
@@ -2432,6 +2628,9 @@ class MediaCenter(Gtk.Application):
 	def key_movie(self, key, in_bar):
 		if in_bar:
 			return False
+		if self.details_on and (key == 'back' or (key == 'ok' and not self.channel)):
+			self.set_details(False)
+			return True
 		steps = {'left': -10, 'right': 10, 'down': -60, 'up': 60, 'rew': -30, 'ff': 30}
 		if self.channel:		# live TV: CH+/CH- the channel, Up/Down the audio track
 			if key == 'back':

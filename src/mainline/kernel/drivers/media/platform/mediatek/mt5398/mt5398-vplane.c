@@ -362,6 +362,7 @@ struct vplane {
 	const struct vp_mode *hw_mode;	/* what the path is set up for, or NULL (as LG left it) */
 	unsigned int hdmi_ports;	/* the DT's mediatek,hdmi-ports, 0 if HDMI can't be shown */
 	unsigned int hdmi;		/* the HDMI port shown (from 1), 0 for B2R; under lock */
+	bool desktop;			/* sysfs "desktop": the OSD shown over the video; under lock */
 
 	struct vplane_scan scan[NSCAN];
 	struct workqueue_struct *wq;	/* tile_unbound */
@@ -850,6 +851,7 @@ static int vp_start_streaming(struct vb2_queue *q, unsigned int count)
 	spin_unlock_irqrestore(&vp->slock, flags);
 	b2r_show(vp, vp->scan[0].dma);
 
+	vp->desktop = false;
 	if (hide_osd)
 		mt5398_osd_video_fullscreen(true);
 	if (!native_fmt(vp))
@@ -864,6 +866,7 @@ static void vp_stop_streaming(struct vb2_queue *q)
 	unsigned long flags;
 
 	mt5398_osd_video_fullscreen(false);
+	vp->desktop = false;
 
 	spin_lock_irqsave(&vp->slock, flags);
 	vp->running = false;
@@ -911,6 +914,7 @@ static void vplane_hdmi_show(struct vplane *vp, unsigned int port)
 	unsigned int i;
 
 	cancel_delayed_work(&vp->back_to_60);
+	vp->desktop = false;
 	if (hide_osd)
 		mt5398_osd_video_fullscreen(true);
 	for (i = 0; i < VPLANE_HDMI_PORT_WORDS; i++)
@@ -936,6 +940,7 @@ static void vplane_hdmi_off(struct vplane *vp)
 	memset(vp->scan[0].va + luma, 0x80, luma / 2);
 	vplane_hw_setup(vp, MODE_1080P, vp->scan[0].dma);	/* puts the input clock back too */
 	vp->hdmi = 0;
+	vp->desktop = false;
 	mt5398_osd_video_fullscreen(false);
 	dev_info(vp->dev, "HDMI off\n");
 }
@@ -979,9 +984,42 @@ static ssize_t hdmi_ports_show(struct device *dev, struct device_attribute *attr
 }
 static DEVICE_ATTR_RO(hdmi_ports);
 
+/*
+ * "desktop": 1 shows the OSD (the desktop, opaque) over a playing video or HDMI input, for a
+ * page of details; 0 hides it again. The picture keeps playing underneath. A new stream or
+ * input starts with it hidden; with neither, the desktop is shown anyway.
+ */
+static ssize_t desktop_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct vplane *vp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(vp->desktop));
+}
+
+static ssize_t desktop_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct vplane *vp = dev_get_drvdata(dev);
+	bool on;
+	int ret;
+
+	ret = kstrtobool(buf, &on);
+	if (ret)
+		return ret;
+	mutex_lock(&vp->lock);
+	if (vb2_is_streaming(&vp->queue) || vp->hdmi) {
+		vp->desktop = on;
+		mt5398_osd_video_fullscreen(on ? false : hide_osd);
+	}
+	mutex_unlock(&vp->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(desktop);
+
 static struct attribute *vplane_attrs[] = {
 	&dev_attr_hdmi.attr,
 	&dev_attr_hdmi_ports.attr,
+	&dev_attr_desktop.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(vplane);

@@ -1,4 +1,4 @@
-# The video plane's HDMI input switch (mt5398-vplane's sysfs "hdmi": 0 off, 1.. the port) for
-# group video, so the desktop user's Media Center can show the HDMI inputs. The attribute
-# appears when the driver binds.
-SUBSYSTEM=="platform", DRIVER=="mt5398-vplane", ACTION=="bind", RUN+="/bin/chgrp video /sys%p/hdmi", RUN+="/bin/chmod g+w /sys%p/hdmi"
+# The video plane's switches in sysfs, for group video, so the desktop user's Media Center can
+# use them: "hdmi" (0 off, 1.. the HDMI input shown) and "desktop" (1: the desktop over a
+# playing video, for Live TV's signal page). The attributes appear when the driver binds.
+SUBSYSTEM=="platform", DRIVER=="mt5398-vplane", ACTION=="bind", RUN+="/bin/chgrp video /sys%p/hdmi /sys%p/desktop", RUN+="/bin/chmod g+w /sys%p/hdmi /sys%p/desktop"

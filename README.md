@@ -172,6 +172,10 @@ A full-screen music and movie player for the remote, started at every boot. Its 
 - Movies play on the video plane: OK pauses, left/right seek 10 s, up/down 1 minute, CH+/CH- change the audio
   track, Back stops. If no frame reaches the screen within seconds (a codec the CPU can't keep up with), it
   stops and says why. `~/.cache/ncplus/media.log` says how each one played.
+- Live TV: CH+/CH- change the channel, up/down the audio track. Info shows the signal over the picture (the
+  sound goes on): lock, strength in dBm from the tuner, and the share of packets the demodulator marked
+  damaged, updated every second, also across CH+/CH-, for aiming an antenna. In a movie, Info shows how it
+  plays. Info or Back goes back to the picture.
 - Red turns the screen off (any key turns it on). Green is the screen timer (off, 5, 10, 15, 30 minutes).
 - Blue or Exit goes back to the desktop; its desktop icon or Home brings it back.
 
