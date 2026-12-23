@@ -65,7 +65,7 @@ Tested on one TV (NetCast 4.5, firmware v04.03.10).
 | Tuner | ATSC: Live TV in the Media Center (channel scan, MPEG-2 decoded by the TV's hardware); DVB adapter 0 for other tools. MediaTek's demodulator, firmware taken from the TV |
 | Reboot, watchdog | both restart LG's system, which then starts Linux again. The kernel log survives in RAM |
 
-Not working: HDMI sound and sources other than 1080p60, interlaced video, hardware decoding of codecs other than H.264 and MPEG-2.
+Not working: HDMI sound and sources other than 1080p60, deinterlacing (interlaced video plays with its two fields woven together), Live TV after many channel changes (the demodulator can stop until the TV is switched off and on), hardware decoding of codecs other than H.264 and MPEG-2.
 
 ## Using it
 

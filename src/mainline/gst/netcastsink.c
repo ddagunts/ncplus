@@ -19,8 +19,8 @@
  * Environment, for measuring (defaults in brackets):
  *   NETCASTSINK_DEADLINE_MS  v4l2sink processing-deadline and max-lateness [40]
  *   NETCASTSINK_IO_MODE      v4l2sink io-mode, e.g. auto or dmabuf-import [chosen at the first
- *                            caps: dmabuf-import behind a V4L2 stateless decoder (v4l2sl*),
- *                            else auto]
+ *                            caps: dmabuf-import for a V4L2 stateless decoder's (v4l2sl*)
+ *                            buffers, else auto]
  *   NETCASTSINK_QOS          0: no QoS events upstream (diagnostic only) [1]
  *   NETCASTSINK_STATS        a file: at each pause or stop, append v4l2sink's rendered and
  *                            dropped (too late) frame counts since the last segment (seek)
@@ -156,6 +156,46 @@ static void configure_plane_sink(GstNetcastSink *self, const gchar *dev)
 }
 
 /*
+ * Colorimetry. mt5398-vplane converts with its own matrix whatever the caps say, but v4l2sink's
+ * caps list bt709 first and a V4L2 decoder's caps carry none, so playbin's videoconvert turned
+ * SD video (bt601 by default) into bt709: a conversion into system memory for nothing, which
+ * dmabuf-import then refuses ("Memory 0 is not of DMABUF": SD MPEG-2 channels didn't play).
+ * So the caps this bin offers leave colorimetry open (videoconvert passes the frames on as
+ * they are), and caps that come without it get the default for their size before v4l2sink,
+ * which wants it fixed, sees them.
+ */
+static GstCaps *caps_any_colorimetry(GstCaps *caps)
+{
+	guint i;
+
+	caps = gst_caps_make_writable(caps);
+	for (i = 0; i < gst_caps_get_size(caps); i++)
+		gst_structure_remove_fields(gst_caps_get_structure(caps, i), "colorimetry",
+					    "chroma-site", NULL);
+	return gst_caps_simplify(caps);
+}
+
+/* fixed raw video caps without colorimetry: a copy with GstVideoInfo's default; else NULL */
+static GstCaps *caps_with_colorimetry(GstCaps *caps)
+{
+	GstVideoInfo info;
+	GstCaps *out;
+	gchar *c;
+
+	if (!caps || !gst_caps_is_fixed(caps) ||
+	    gst_structure_has_field(gst_caps_get_structure(caps, 0), "colorimetry") ||
+	    !gst_video_info_from_caps(&info, caps))
+		return NULL;
+	c = gst_video_colorimetry_to_string(&info.colorimetry);
+	if (!c)
+		return NULL;
+	out = gst_caps_copy(caps);
+	gst_caps_set_simple(out, "colorimetry", G_TYPE_STRING, c, NULL);
+	g_free(c);
+	return out;
+}
+
+/*
  * The allocation query on the bin's sink pad. v4l2sink refuses it when the query's caps differ
  * from the caps its pool was set up with, even in fields it doesn't care about. That's always
  * the case behind playbin's videoconvert: the decoder's caps carry no colorimetry and
@@ -166,12 +206,45 @@ static void configure_plane_sink(GstNetcastSink *self, const gchar *dev)
 static gboolean sink_query(GstPad *pad, GstObject *parent, GstQuery *query)
 {
 	GstPad *target = gst_ghost_pad_get_target(GST_GHOST_PAD(pad));
-	gboolean ret = FALSE;
+	gboolean plane = GST_NETCAST_SINK(parent)->plane, ret = FALSE;
+	GstCaps *caps, *with = NULL;
 
-	/* what the ghost pad does by default: ask the pad it stands for */
-	if (target) {
+	if (plane && GST_QUERY_TYPE(query) == GST_QUERY_ACCEPT_CAPS) {
+		gst_query_parse_accept_caps(query, &caps);
+		with = caps_with_colorimetry(caps);
+	}
+	if (with) {
+		/* caps without colorimetry: ask about them as v4l2sink will get them */
+		GstQuery *q = gst_query_new_accept_caps(with);
+		gboolean ok = FALSE;
+
+		if (target && gst_pad_query(target, q))
+			gst_query_parse_accept_caps_result(q, &ok);
+		gst_query_set_accept_caps_result(query, ok);
+		gst_query_unref(q);
+		gst_caps_unref(with);
+		ret = TRUE;
+	} else if (target) {
+		/* what the ghost pad does by default: ask the pad it stands for */
 		ret = gst_pad_query(target, query);
+	}
+	if (target)
 		gst_object_unref(target);
+
+	if (plane && ret && GST_QUERY_TYPE(query) == GST_QUERY_CAPS) {
+		GstCaps *filter, *res;
+
+		gst_query_parse_caps(query, &filter);
+		gst_query_parse_caps_result(query, &res);
+		res = caps_any_colorimetry(gst_caps_ref(res));
+		if (filter) {
+			GstCaps *t = gst_caps_intersect_full(filter, res, GST_CAPS_INTERSECT_FIRST);
+
+			gst_caps_unref(res);
+			res = t;
+		}
+		gst_query_set_caps_result(query, res);
+		gst_caps_unref(res);
 	}
 
 	if (GST_QUERY_TYPE(query) == GST_QUERY_ALLOCATION && !ret &&
@@ -184,11 +257,12 @@ static gboolean sink_query(GstPad *pad, GstObject *parent, GstQuery *query)
 }
 
 /*
- * Is the element producing the buffers that reach @sinkpad a V4L2 stateless decoder
- * (v4l2slh264dec & co.)? Walks upstream through bins (ghost pads) and through elements that pass
- * buffers on (queues, playbin's stream synchronizer and converters: their internal links).
+ * The src pad of the V4L2 stateless decoder (v4l2slh264dec & co.) upstream of @sinkpad, if there
+ * is one (a reference), else NULL. Walks upstream through bins (ghost pads) and through elements
+ * that pass buffers on (queues, playbin's stream synchronizer and converters: their internal
+ * links).
  */
-static gboolean from_v4l2_decoder(GstPad *sinkpad)
+static GstPad *v4l2_decoder_src(GstPad *sinkpad)
 {
 	GstPad *pad = gst_pad_get_peer(sinkpad);	/* a src pad */
 	gboolean found = FALSE;
@@ -227,29 +301,73 @@ static gboolean from_v4l2_decoder(GstPad *sinkpad)
 			if (it)
 				gst_iterator_free(it);
 		}
+		if (found)
+			break;
 		gst_object_unref(pad);
 		pad = next;
 	}
+	if (found)
+		return pad;
 	if (pad)
 		gst_object_unref(pad);
-	return found;
+	return NULL;
+}
+
+/*
+ * Do the buffers that come with @caps leave a V4L2 decoder upstream of @pad as they are? Only if
+ * the converters in between (playbin's videoconvert and videoscale) pass them through, which they
+ * do when the video they put out is the decoder's: they make new ones in system memory otherwise,
+ * as for SD channels with non-square pixels (scaled to square ones).
+ */
+static gboolean decoder_buffers(GstNetcastSink *self, GstPad *pad, GstCaps *caps)
+{
+	GstPad *src = v4l2_decoder_src(pad);
+	GstCaps *dcaps = src ? gst_pad_get_current_caps(src) : NULL;
+	GstVideoInfo in, out;
+	gboolean same = dcaps && gst_video_info_from_caps(&in, dcaps) &&
+			gst_video_info_from_caps(&out, caps) && gst_video_info_is_equal(&in, &out);
+
+	if (src && !same)
+		GST_INFO_OBJECT(self, "converted after the V4L2 decoder: %" GST_PTR_FORMAT " -> %"
+				GST_PTR_FORMAT, dcaps, caps);
+	if (dcaps)
+		gst_caps_unref(dcaps);
+	if (src)
+		gst_object_unref(src);
+	return same;
 }
 
 /*
  * The first caps: choose v4l2sink's io-mode before it sets up its pool. Behind mt5398-vdec,
  * dmabuf-import hands the decoder's buffers to mt5398-vplane, which then shows the decoder's
- * tiled picture with no copy at all; software decoders' system memory needs auto (a copy).
+ * tiled picture with no copy at all; system memory (software decoders, or a conversion after
+ * the decoder) needs auto (a copy).
  */
 static gboolean sink_event(GstPad *pad, GstObject *parent, GstEvent *event)
 {
 	GstNetcastSink *self = GST_NETCAST_SINK(parent);
 
 	if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS && self->plane && !self->io_chosen) {
-		gboolean hw = from_v4l2_decoder(pad);
+		GstCaps *caps;
+		gboolean hw;
+
+		gst_event_parse_caps(event, &caps);
+		hw = decoder_buffers(self, pad, caps);
 
 		gst_util_set_object_arg(G_OBJECT(self->sink), "io-mode", hw ? "dmabuf-import" : "auto");
 		self->io_chosen = TRUE;
-		GST_INFO_OBJECT(self, "io-mode %s", hw ? "dmabuf-import (V4L2 decoder upstream)" : "auto");
+		GST_INFO_OBJECT(self, "io-mode %s", hw ? "dmabuf-import (the V4L2 decoder's buffers)" : "auto");
+	}
+	if (GST_EVENT_TYPE(event) == GST_EVENT_CAPS && self->plane) {
+		GstCaps *caps, *with;
+
+		gst_event_parse_caps(event, &caps);
+		with = caps_with_colorimetry(caps);
+		if (with) {
+			gst_event_unref(event);
+			event = gst_event_new_caps(with);
+			gst_caps_unref(with);
+		}
 	}
 	return gst_pad_event_default(pad, parent, event);
 }

@@ -54,7 +54,8 @@
  * it keeps running after the jump; the driver writes LG's state for the port and for the path
  * (mt5398-vplane-path-hdmi.h, from LG showing a 1080p60 source): 1080p60 sources only.
  *
- * Not done: 720p at 60 Hz, 720p films at 48/50 Hz, a window inside the desktop, interlaced sources, audio/video sync beyond "show the
+ * Not done: 720p at 60 Hz, 720p films at 48/50 Hz, a window inside the desktop, deinterlacing (interlaced
+ * frames are shown with their two fields woven together), audio/video sync beyond "show the
  * latest frame at the next vsync".
  */
 #include <linux/debugfs.h>
@@ -1039,7 +1040,14 @@ static void fill_fmt(struct v4l2_pix_format_mplane *f, u32 fourcc, u32 w, u32 h)
 	memset(f->reserved, 0, sizeof(f->reserved));
 	f->pixelformat = fourcc;
 	f->num_planes = 1;
-	f->field = V4L2_FIELD_NONE;
+	/*
+	 * Interlaced video with both fields in one buffer, a line of each in turn (MPEG-2 frame
+	 * pictures of 1080i and 480i broadcasts), is laid out as a whole frame: it is shown as
+	 * one, the two fields woven together (no deinterlacing yet). Separate fields are not.
+	 */
+	if (f->field != V4L2_FIELD_INTERLACED && f->field != V4L2_FIELD_INTERLACED_TB &&
+	    f->field != V4L2_FIELD_INTERLACED_BT)
+		f->field = V4L2_FIELD_NONE;
 	/* the path converts with its own (LG's 720p) matrix: any colorimetry is taken as given */
 	if (f->colorspace == V4L2_COLORSPACE_DEFAULT)
 		f->colorspace = V4L2_COLORSPACE_REC709;

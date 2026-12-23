@@ -639,8 +639,25 @@ SIF and GPIO calls; `tools/tunerdecode.py` turns a trace into a replay list), th
   `fire.sh` switches LG to Live TV with the TV key (377) for 10 s when the front end is still off; after
   that, a steady lock and 41 channels in a scan. Reading the demod's byte registers in bulk (`0x000-0x49f`
   or beyond, through the lane mask) stalls its firmware (status `+0x4bc` = `0x3c8`): reload the driver.
-- Unsolved: after a jump with LG *playing* Live TV, the firmware once refused every command (`+0x4bc` bit 6
-  stuck, CTRL read back `0x5d` after the load) even after a driver reload. Seen once.
+- Unsolved: the firmware sometimes stops taking commands (`+0x4bc` bit 6 stays set) and a driver reload
+  doesn't help (the code loads, the first command times out); byte registers then read back junk
+  (`0x000` = `0x4c` where it is `0xbf`). Seen after a jump with LG *playing* Live TV, and once 12 s into a
+  480i channel whose pipeline failed (the SD bug below, since fixed). Only a power cycle brings it back.
+  Reproduced by hopping channels with `playbin` (8 s each, 9 channels on 6 frequencies): stuck at hop 11,
+  and at hop 55 with every command spaced 5 ms apart as LG's driver does (so not that). 200 tunes with
+  the frontend kept open, no playback, never stuck. Each time the firmware had answered a status poll
+  (`+0x4c8` holds its reply) and never took the next one.
+- **Most channels are interlaced**, here every SD one (480i at 640, 704 and 852 wide; 25.1 is 640x360) and
+  the 1080i networks, all coded as frame pictures. The decoder already handled those; what failed was
+  `v4l2sink` asking `mt5398-vplane` for `V4L2_FIELD_INTERLACED` ("does not support interleaved
+  interlacing"). The plane now takes the interleaved field orders as whole frames, the two fields woven
+  together (no deinterlacing yet). Two more SD failures were in playbin's converters, which made new
+  buffers in system memory that `netcastsink`'s `dmabuf-import` refused ("Memory 0 is not of DMABUF"):
+  `videoconvert` turned SD's default bt601 into the bt709 `v4l2sink` lists first (the decoder's caps carry
+  no colorimetry), and `videoscale` turned non-square pixels (704x480 at 40/33) into square ones
+  (704x396). `netcastsink` now leaves colorimetry open in its caps (filling in the default for
+  `v4l2sink`), and imports the decoder's buffers only when what arrives is the decoder's output
+  unchanged. Of 27 channels tried, all play but the four on RF 34 (continuity errors: reception).
 - **The Si2158 must be set as LG does: `DTV_CONFIG_IF_PORT` (0x0702) = 0x0100** (IF output 1, AGC source 1)
   and a 6 MHz IF (0x0706). `si2157` always writes AGC source 0 (nothing locks then, and the wrong value stays
   until LG's next boot resets the tuner) and runs ATSC at 3.25 MHz, so the driver sets both after si2157 and
@@ -676,10 +693,11 @@ Only ever boot a new kernel on a TV that passes `ncpreflight`.
 - Tuner: an EPG from PSIP; a full-stream filter (PID 0x2000) if the demux has one; analog (the "ATD"
   demodulator) and QAM untested. Media Center froze the TV once on starting a channel (not reproduced).
 - HDMI: other source modes, sound, HDCP, the MHL port ([HDMI inputs](#hdmi-inputs)).
-- To do: interlaced decoding (MPEG-2 field pictures and H.264
-  MBAFF/PAFF in mt5398-vdec, then deinterlacing on the path), which most ATSC 1080i channels need.
-- Not working: interlaced video,
-  hardware decoding of anything but H.264 and MPEG-2, MPEG-2 field pictures.
+- To do: deinterlacing on the path (interlaced video is shown with its fields woven together), SD
+  pictures scaled up to the screen (shown at their own size now), and in mt5398-vdec MPEG-2 field
+  pictures and H.264 MBAFF/PAFF (no channel here needed them).
+- Not working: deinterlacing, MPEG-2 field pictures, interlaced H.264, hardware decoding of anything but
+  H.264 and MPEG-2.
 - GPU: no desktop integration (X11, Wayland, GBM, Mesa); an accelerated desktop would have to scan GPU memory
   out directly. Open questions in [docs/sgx544.md](docs/sgx544.md).
 - Audio: why the DSP sends 0xf3/0xf7 after about a day. Maybe cap the volume range lower (about -15 dB).
