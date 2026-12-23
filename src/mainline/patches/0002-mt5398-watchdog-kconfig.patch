@@ -1,5 +1,5 @@
 diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
-index f7d0a0c..e9b6563 100644
+index 9123f72..8e594dd 100644
 --- a/drivers/watchdog/Kconfig
 +++ b/drivers/watchdog/Kconfig
 @@ -965,6 +965,14 @@ config MEDIATEK_WATCHDOG

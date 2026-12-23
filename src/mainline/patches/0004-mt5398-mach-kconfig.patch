@@ -1,8 +1,8 @@
 diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
-index ffbc7f3..6dbae30 100644
+index 0cc289a..dd0bec1 100644
 --- a/arch/arm/Kconfig
 +++ b/arch/arm/Kconfig
-@@ -415,6 +415,8 @@ source "arch/arm/mach-mmp/Kconfig"
+@@ -413,6 +413,8 @@ source "arch/arm/mach-mmp/Kconfig"
  
  source "arch/arm/mach-mstar/Kconfig"
  

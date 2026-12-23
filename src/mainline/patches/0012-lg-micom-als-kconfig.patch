@@ -1,7 +1,8 @@
 diff --git a/drivers/iio/light/Kconfig b/drivers/iio/light/Kconfig
+index 462fff1..d8db6ee 100644
 --- a/drivers/iio/light/Kconfig
 +++ b/drivers/iio/light/Kconfig
-@@ -422,6 +422,16 @@
+@@ -422,6 +422,16 @@ config LTR390
  	  This driver can also be built as a module.  If so, the module
  	  will be called ltr390.
  
@@ -19,9 +20,10 @@ diff --git a/drivers/iio/light/Kconfig b/drivers/iio/light/Kconfig
  	tristate "LTR-501ALS-01 light sensor"
  	depends on I2C
 diff --git a/drivers/iio/light/Makefile b/drivers/iio/light/Makefile
+index 6672ed0..8d6437c 100644
 --- a/drivers/iio/light/Makefile
 +++ b/drivers/iio/light/Makefile
-@@ -36,6 +36,7 @@
+@@ -36,6 +36,7 @@ obj-$(CONFIG_ISL29125)		+= isl29125.o
  obj-$(CONFIG_ISL76682)		+= isl76682.o
  obj-$(CONFIG_JSA1212)		+= jsa1212.o
  obj-$(CONFIG_SENSORS_LM3533)	+= lm3533-als.o

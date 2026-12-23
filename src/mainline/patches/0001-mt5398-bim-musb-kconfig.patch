@@ -1,10 +1,10 @@
 diff --git a/drivers/irqchip/Kconfig b/drivers/irqchip/Kconfig
-index 01f8415..5e9501e 100644
+index ca915fc..33979ae 100644
 --- a/drivers/irqchip/Kconfig
 +++ b/drivers/irqchip/Kconfig
-@@ -840,4 +840,13 @@ config SUNPLUS_SP7021_INTC
- 	  chained controller, routing all interrupt source in P-Chip to
- 	  the primary controller on C-Chip.
+@@ -852,4 +852,13 @@ config IRQCHIP_XILINX_SMMU_CSR
+ 	  ZynqMP-class platforms where a vendor CSR block mediates SMMU
+ 	  interrupts.
  
 +config MT5398_BIM
 +	bool "MediaTek MT5398 BIM interrupt gate"
@@ -17,7 +17,7 @@ index 01f8415..5e9501e 100644
 +
  endmenu
 diff --git a/drivers/irqchip/Makefile b/drivers/irqchip/Makefile
-index ab33ccc..ae410a8 100644
+index 16a5fd1..c73f9ac 100644
 --- a/drivers/irqchip/Makefile
 +++ b/drivers/irqchip/Makefile
 @@ -73,6 +73,7 @@ obj-$(CONFIG_BRCMSTB_L2_IRQ)		+= irq-brcmstb-l2.o

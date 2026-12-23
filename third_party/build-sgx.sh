@@ -23,11 +23,12 @@
 # The kernel must have CONFIG_MODULES=y.
 # SGX_FRESH=1: build from a new clone (third_party/mainline/sgx-fresh, replaced each time) with
 # only the exported patches, not from the third_party/sgx-km work tree: checks that they apply.
+# SGX_URL=file://$PWD/third_party/sgx-km clones the tag from the local work tree (git.ti.com down).
 set -euo pipefail
 
 TOP="$(cd "$(dirname "$0")/.." && pwd)"
 TAG=TI_LINUX_OMAP_SGX_DDK_1.9_2253347
-URL=https://git.ti.com/git/graphics/omap5-sgx-ddk-linux.git
+URL=${SGX_URL:-https://git.ti.com/git/graphics/omap5-sgx-ddk-linux.git}
 W="$TOP/third_party/sgx-km"
 if [ "${SGX_FRESH:-0}" = 1 ]; then
 	W="$TOP/third_party/mainline/sgx-fresh"

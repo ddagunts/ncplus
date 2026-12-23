@@ -34,10 +34,10 @@ index 48d30bf..4123742 100644
  obj-$(CONFIG_TINYDRM_HX8357D)		+= hx8357d.o
  obj-$(CONFIG_TINYDRM_ILI9163)		+= ili9163.o
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
-index 7364931..f6e5b8e 100644
+index c40e89c..c3326a2 100644
 --- a/drivers/misc/Kconfig
 +++ b/drivers/misc/Kconfig
-@@ -438,6 +438,22 @@ config MISC_RTSX
+@@ -440,6 +440,22 @@ config MISC_RTSX
  	tristate
  	default MISC_RTSX_PCI || MISC_RTSX_USB
  
@@ -61,7 +61,7 @@ index 7364931..f6e5b8e 100644
  	tristate "Open Profile for DICE driver"
  	depends on OF_RESERVED_MEM
 diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
-index e8d8d5d..4ac0718 100644
+index 7cc3d61..ebc2d81 100644
 --- a/drivers/misc/Makefile
 +++ b/drivers/misc/Makefile
 @@ -55,6 +55,7 @@ obj-$(CONFIG_UACCE)		+= uacce/

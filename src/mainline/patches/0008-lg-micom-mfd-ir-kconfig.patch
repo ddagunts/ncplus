@@ -29,10 +29,10 @@ index 2bca6f7..0dd427c 100644
  obj-$(CONFIG_IR_MESON) += meson-ir.o
  obj-$(CONFIG_IR_MESON_TX) += meson-ir-tx.o
 diff --git a/drivers/mfd/Kconfig b/drivers/mfd/Kconfig
-index 857ca3b..470a93d 100644
+index 87ed55c..42b137e 100644
 --- a/drivers/mfd/Kconfig
 +++ b/drivers/mfd/Kconfig
-@@ -1661,6 +1661,13 @@ config MFD_TI_AM335X_TSCADC
+@@ -1675,6 +1675,13 @@ config MFD_TI_AM335X_TSCADC
  	  To compile this driver as a module, choose M here: the
  	  module will be called ti_am335x_tscadc.
  
@@ -47,10 +47,10 @@ index 857ca3b..470a93d 100644
  	tristate "TI/National Semiconductor LP3943 MFD Driver"
  	depends on I2C
 diff --git a/drivers/mfd/Makefile b/drivers/mfd/Makefile
-index 72d3944..7906d36 100644
+index f8101d2..670858d 100644
 --- a/drivers/mfd/Makefile
 +++ b/drivers/mfd/Makefile
-@@ -154,6 +154,7 @@ obj-$(CONFIG_MFD_AXP20X)	+= axp20x.o
+@@ -155,6 +155,7 @@ obj-$(CONFIG_MFD_AXP20X)	+= axp20x.o
  obj-$(CONFIG_MFD_AXP20X_I2C)	+= axp20x-i2c.o
  obj-$(CONFIG_MFD_AXP20X_RSB)	+= axp20x-rsb.o
  

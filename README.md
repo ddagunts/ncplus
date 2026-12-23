@@ -1,6 +1,6 @@
 # ncplus
 
-Mainline Linux 7.3 and Debian 13 on LG NetCast smart TVs from 2013-2014 (MediaTek MT5398).
+Mainline Linux 7.4 and Debian 13 on LG NetCast smart TVs from 2013-2014 (MediaTek MT5398).
 
 ![The Media Center playing music, with the Bars visualizer](docs/media/media-center.png)
 
@@ -9,7 +9,7 @@ Mainline Linux 7.3 and Debian 13 on LG NetCast smart TVs from 2013-2014 (MediaTe
 The TVs have a dual Cortex-A9, a PowerVR SGX544 and 726 MB of RAM. LG shipped them with Linux 3.0.13 and
 glibc 2.12. This project runs a stock Debian armhf on them, with Xfce, Firefox and apt on the TV panel, on
 drivers of its own for the display, video decoder, USB, sound, remote, backlight and second CPU. The
-[GPU](#gpu) runs OpenGL ES 2 through IMG's kernel driver, ported to Linux 7.3.
+[GPU](#gpu) runs OpenGL ES 2 through IMG's kernel driver, ported to Linux 7.4.
 
 > These TVs are easy to brick, permanently. Only boot another kernel on a TV that passes the
 > [preflight check](#safety), and read [Safety](#safety) first. No warranty, and no responsibility for
@@ -203,7 +203,7 @@ whatever LG's system is using, put `NETCAST_HZ=50` (or `NETCAST_HZ=keep`) in fro
 
 ## How it boots
 
-LG's system starts normally, and its kernel then hands over to Linux 7.3 in RAM. LG built it without kexec,
+LG's system starts normally, and its kernel then hands over to Linux 7.4 in RAM. LG built it without kexec,
 so [`nckexec`](src/kmod/nckexec.c) brings its own as a module. `fire.sh` runs the preflight check, makes sure
 LG is playing its input (so the speakers carry Linux's sound later), sets the panel's refresh rate with
 [`ncrate`](src/tools/ncrate.c), and loads `nckexec`, which stages the kernel in pages above 16 MB. Then
@@ -230,7 +230,7 @@ The register-level detail is in [FINDINGS.md](FINDINGS.md) and [docs/sgx544.md](
 
 OpenGL ES 2 programs run on the SGX544, render straight into the display's buffers and flip them on the panel
 without tearing. No open driver supports this core, so this uses IMG's: TI's release of the DDK 1.9 kernel
-module (MIT/GPL-2.0), changed to match LG's build and ported to 7.3. The OpenGL ES libraries are the TV's
+module (MIT/GPL-2.0), changed to match LG's build and ported to 7.4. The OpenGL ES libraries are the TV's
 own: `fire.sh` copies them to the stick, and they are never shipped here.
 
 | | |

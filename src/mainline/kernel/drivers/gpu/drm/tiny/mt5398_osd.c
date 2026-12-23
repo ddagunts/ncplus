@@ -60,6 +60,7 @@
 #include <drm/drm_crtc.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_encoder.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fourcc.h>
@@ -72,7 +73,6 @@
 #include <drm/drm_plane.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
-#include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
 
 #include <linux/soc/mediatek/mt5398-osd.h>
@@ -430,7 +430,7 @@ static const struct drm_plane_funcs osd_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
 	.destroy = drm_plane_cleanup,
-	.reset = drm_atomic_helper_plane_reset,
+	.atomic_create_state = drm_atomic_helper_plane_create_state,
 	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 	.atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
 };
@@ -559,8 +559,12 @@ static const struct drm_crtc_helper_funcs osd_crtc_helper_funcs = {
 	.atomic_flush = osd_crtc_atomic_flush,
 };
 
+static const struct drm_encoder_funcs osd_encoder_funcs = {
+	.destroy = drm_encoder_cleanup,
+};
+
 static const struct drm_crtc_funcs osd_crtc_funcs = {
-	.reset = drm_atomic_helper_crtc_reset,
+	.atomic_create_state = drm_atomic_helper_crtc_create_state,
 	.destroy = drm_crtc_cleanup,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
@@ -690,7 +694,7 @@ static int osd_kms_init(struct mt5398_osd *osd)
 		return ret;
 	drm_crtc_helper_add(&osd->crtc, &osd_crtc_helper_funcs);
 
-	ret = drm_simple_encoder_init(drm, &osd->encoder, DRM_MODE_ENCODER_NONE);
+	ret = drm_encoder_init(drm, &osd->encoder, &osd_encoder_funcs, DRM_MODE_ENCODER_NONE, NULL);
 	if (ret)
 		return ret;
 	osd->encoder.possible_crtcs = drm_crtc_mask(&osd->crtc);
