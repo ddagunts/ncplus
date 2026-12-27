@@ -1,0 +1,7 @@
+<!-- ncplus: Kodi on the TV draws with the CPU (Mesa's llvmpipe: no OpenGL ES for X on the
+     SGX544). Redraw only the parts of the screen that changed, instead of every frame. -->
+<advancedsettings version="1.0">
+  <gui>
+    <algorithmdirtyregions>3</algorithmdirtyregions>
+  </gui>
+</advancedsettings>

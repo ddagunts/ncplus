@@ -3,7 +3,8 @@
  * A window-system module (WSEGL, interface version 2) for LG's PowerVR DDK 1.9 EGL
  * (libIMGegl.so) on the mainline kernel: pbuffers, and windows that are a set of buffers the
  * caller owns (netcast_window.h), each wrapped for the GPU with PVRSRVWrapExtMemory(). Nothing
- * here touches the display: the caller's swap() shows a finished buffer.
+ * here touches the display: the caller's swap() shows a finished buffer. Our libgbm
+ * (src/mainline/sgx/gbm) makes its gbm_surface such a window, for KMS programs.
  *
  * LG's IMGegl first tries libpvrPVR2D_CobraNetCast40WSEGL.so (needs LG's libUMA.so, absent
  * under Debian) and then falls back to libpvrEWS_NullWSEGL.so, so this is installed under
@@ -68,10 +69,16 @@ static const struct wsegl_caps caps[] = {
 	{ WSEGL_NO_CAPS, 0 },
 };
 
-/* window configs (EGL adds pbuffer support to them) */
+/*
+ * Window configs (EGL adds pbuffer support to them). The native visual ID is the DRM fourcc
+ * of what a window's buffers hold, as Mesa's GBM platform gives it: KMS programs (Kodi) pick
+ * the config whose EGL_NATIVE_VISUAL_ID is their plane's format. XRGB8888 rather than
+ * ARGB8888: the panel's plane shows XRGB opaque, whatever alpha the GPU wrote.
+ */
+#define FOURCC(a, b, c, d) ((u32)(a) | ((u32)(b) << 8) | ((u32)(c) << 16) | ((u32)(d) << 24))
 static struct wsegl_config configs[] = {
-	{ WSEGL_DRAWABLE_WINDOW, WSEGL_PIXELFORMAT_8888, 0, 0, 0, NULL, 0, 0 },
-	{ WSEGL_DRAWABLE_WINDOW, WSEGL_PIXELFORMAT_565, 0, 0, 0, NULL, 0, 0 },
+	{ WSEGL_DRAWABLE_WINDOW, WSEGL_PIXELFORMAT_8888, 0, 0, FOURCC('X', 'R', '2', '4'), NULL, 0, 0 },
+	{ WSEGL_DRAWABLE_WINDOW, WSEGL_PIXELFORMAT_565, 0, 0, FOURCC('R', 'G', '1', '6'), NULL, 0, 0 },
 	{ WSEGL_NO_DRAWABLE, 0, 0, 0, 0, NULL, 0, 0 },
 };
 

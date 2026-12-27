@@ -1,0 +1,18 @@
+<!-- ncplus: the LG remote's keys that Kodi doesn't know (src/mainline/kernel/drivers/media/rc/
+     lg-micom-ir.c sends them as F1-F4 and F13-F16; Kodi has no name for F16, Favourites).
+     Arrows, OK, Back (Esc), Home, CH+/CH- (Page Up/Down), the transport keys and the volume
+     keys work as Kodi has them. -->
+<keymap>
+  <global>
+    <keyboard>
+      <f13>Info</f13>                                   <!-- Info -->
+      <f14>ContextMenu</f14>                            <!-- Guide: the menu of what is chosen -->
+      <f4>ActivateWindow(ShutdownMenu)</f4>             <!-- Blue: Exit is there -->
+    </keyboard>
+  </global>
+  <FullscreenVideo>
+    <keyboard>
+      <f13>OSD</f13>
+    </keyboard>
+  </FullscreenVideo>
+</keymap>

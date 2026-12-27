@@ -251,9 +251,9 @@ own: `fire.sh` copies them to the stick, and they are never shipped here.
 | Readback | slow: 260 ms for a 1280x720 frame |
 
 Limits: LG's libraries are soft-float, so GPU programs must be built for armel (the armel C library is in the
-image). There is no X11, Wayland, GBM or Mesa support, so no GPU windows on the desktop and no WebGL; on
-screen means full screen with the desktop stopped. A 1080p upload takes longer than a refresh, which is why
-the desktop stays on the CPU.
+image). There is no X11, Wayland or Mesa support, so no GPU windows on the desktop and no WebGL; on screen
+means full screen with the desktop stopped or on another console. A 1080p upload takes longer than a
+refresh, which is why the desktop stays on the CPU.
 
 The driver isn't loaded at boot. This loads it, starts the GPU and runs an off-screen test (results in
 `pvrtest.log` and `frame.ppm` beside the script); an empty file `netcast/mainline/pvrtest` on the stick runs
@@ -268,6 +268,12 @@ sudo sh -c 'cd /run/pvr && LD_LIBRARY_PATH=/run/pvr ./sgxgltest -b'    # benchma
 `sudo systemctl stop lightdm`). To write your own, start from [`sgxflip.c`](src/mainline/sgx/test/sgxflip.c),
 which passes KMS buffers to `eglCreateWindowSurface` in a
 [`struct netcast_window`](src/mainline/sgx/wsegl/netcast_window.h).
+
+**Kodi on the GPU** (a proof of concept): an armel Kodi in its own root, with its GBM windowing on a small
+`libgbm` over the same window code, draws its interface at 1080p on the SGX544 (31 fps in the menus, a third
+of one core, against both cores on the CPU renderer). Sound and the remote work; video doesn't use the
+hardware yet. How to set it up and the measurements: [docs/sgx544.md](docs/sgx544.md#kodi-on-the-gpu-proof-of-concept),
+[`kodi-gpu.sh`](src/mainline/sgx/gbm/kodi-gpu.sh).
 
 ## Building
 

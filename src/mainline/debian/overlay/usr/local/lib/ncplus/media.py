@@ -27,13 +27,19 @@ nothing of this window shows over a movie); music goes to PipeWire.
 Live TV: the channels ncplus-tvscan (tvscan.py) found, played by playbin as dvb://<name>
 (dvbbasebin, which reads the same channel list); MPEG-2 is decoded by mt5398-vdec too.
 
+Kodi: the top menu's Kodi entry starts it (Debian's kodi, drawn by the CPU through Mesa, as
+the desktop is; video is decoded in software) and hides us; when it ends (its power menu's
+Exit) we come back. Home is Kodi's own meanwhile.
+
 HDMI n: mt5398-vplane shows the input on the video plane itself (its sysfs "hdmi", writable by
 group video through a udev rule), the desktop off; Back leaves. No sound from HDMI yet.
 
 Keys are matched by X key code (evdev code + 8), the remote's keymap being lg-micom-ir.c.
 On the Xfce desktop the panel's volume plugin grabs the media keys (Play, ...) and sends them
 to MPRIS players, so the player is also on D-Bus as org.mpris.MediaPlayer2.ncplus_media; in
-the Media Center session, without the panel, they come to our window.
+the Media Center session, without the panel, they come to our window. The panel's plugin is
+also what turns the volume keys into the speakers' volume: in our session we take them for
+the whole screen instead (Session, Volume: wpctl, in steps of VOLUME_STEP).
 """
 import colorsys
 import ctypes
@@ -91,6 +97,8 @@ ART_DIR = os.path.join(CACHE, 'art')	# album art at ART px, so a share's 3000 px
 ART_KEEP = 400			# pictures kept there, the most recently used
 LISTINGS_KEPT = 32		# folders whose listing is kept, so Back shows the folder at once
 TERMINAL = ['xfce4-terminal', '--maximize', '--font=DejaVu Sans Mono 16']	# read from the sofa
+KODI = ['kodi']
+VOLUME_STEP = 5			# % a volume key moves, as the panel's volume plugin does
 ART = 440			# album art, pixels square
 IMAGE_EXT = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'}
 ART_NAMES = ('cover', 'folder', 'front', 'albumart', 'album')	# preferred, in this order
@@ -135,6 +143,7 @@ KEYCODES = {
 	176: 'rew', 216: 'ff',			# KEY_REWIND, KEY_FASTFORWARD
 	173: 'prev', 171: 'next',		# KEY_PREVIOUSSONG, KEY_NEXTSONG (keyboards)
 	112: 'pgup', 117: 'pgdn',		# CH+ / CH-
+	121: 'mute', 122: 'voldown', 123: 'volup',	# KEY_MUTE, KEY_VOLUMEDOWN, KEY_VOLUMEUP
 	67: 'red', 68: 'green', 69: 'yellow', 70: 'blue',	# F1-F4
 	191: 'info', 192: 'guide', 193: 'tv', 194: 'favourites',	# F13-F16
 }
@@ -1582,19 +1591,84 @@ def own_process(name):
 	return next(own_processes(name), None)
 
 
+class Volume:
+	"""The speakers' volume, for the volume keys where no panel plugin takes them (Session):
+	PipeWire's default sink through wpctl, in a thread of its own (a wpctl takes ~50 ms on
+	the TV: the remote stays quick, and a held key's repeats add up rather than queue up)."""
+
+	SINK = '@DEFAULT_AUDIO_SINK@'
+
+	def __init__(self, app):
+		self.app = app
+		self.lock = threading.Lock()
+		self.pending = 0		# volume steps not yet sent, + up, - down
+		self.mute = False		# a mute toggle not yet sent
+		self.busy = False
+
+	def key(self, what):
+		with self.lock:
+			if what == 'mute':
+				self.mute = not self.mute
+			else:
+				self.pending += 1 if what == 'volup' else -1
+			if self.busy:
+				return
+			self.busy = True
+		threading.Thread(target=self.run, daemon=True).start()
+
+	def wpctl(self, *args):
+		try:
+			r = subprocess.run(['wpctl'] + list(args), capture_output=True, text=True, timeout=5)
+		except (OSError, subprocess.TimeoutExpired) as e:
+			log('wpctl:', e)
+			return None
+		if r.returncode:
+			log('wpctl %s: %s' % (' '.join(args), r.stderr.strip()))
+			return None
+		return r.stdout
+
+	def run(self):
+		while True:
+			with self.lock:
+				steps, mute = self.pending, self.mute
+				self.pending, self.mute = 0, False
+				if not steps and not mute:
+					self.busy = False
+					break
+			if mute:
+				self.wpctl('set-mute', self.SINK, 'toggle')
+			if steps:
+				# up to 100%, and up unmutes, as the panel's plugin does
+				self.wpctl('set-volume', '-l', '1.0', self.SINK,
+					   '%d%%%s' % (abs(steps) * VOLUME_STEP, '+' if steps > 0 else '-'))
+				if steps > 0:
+					self.wpctl('set-mute', self.SINK, '0')
+		out = self.wpctl('get-volume', self.SINK)	# "Volume: 0.35" or "Volume: 0.35 [MUTED]"
+		m = re.match(r'Volume: ([0-9.]+)', out or '')
+		if m:
+			text = 'Muted' if '[MUTED]' in out else 'Volume %d%%' % round(float(m.group(1)) * 100)
+			GLib.idle_add(lambda: (self.app.toast(text, seconds=2, quiet=True), False)[1])
+
+
 class Session:
 	"""The Media Center session (media-session runs us with --session), without the desktop:
 	xfwm4 alone, so our window is full screen and what we open (Terminal) gets a frame and
 	the focus, and the remote's Home taken for the whole screen (Keybinder: Xfce's shortcuts
-	don't run here), so it comes back from any window. Exit starts the Xfce desktop in this X
+	don't run here), so it comes back from any window, and so are the volume keys (Volume:
+	the panel's volume plugin did that on the desktop). Exit starts the Xfce desktop in this X
 	session (startxfce4; our xfwm4 makes way for its own). When that ends (Log Out), our
 	xfwm4 and the Media Center come back."""
+
+	VOLUME_KEYS = {'XF86AudioRaiseVolume': 'volup', 'XF86AudioLowerVolume': 'voldown',
+		       'XF86AudioMute': 'mute'}
 
 	def __init__(self, app):
 		self.app = app
 		self.wm = None			# our xfwm4 (Popen)
 		self.desktop = None		# startxfce4 (Popen), or the pid of an xfce4-session found
 		self.home_bound = False
+		self.volume_bound = False
+		self.volume = Volume(app)
 		if Keybinder:
 			Keybinder.init()
 		pid = own_process('xfce4-session')	# restarted after a crash, under the desktop
@@ -1603,6 +1677,7 @@ class Session:
 		else:
 			self.start_wm()
 			self.bind_home(True)
+			self.bind_volume(True)
 
 	def start_wm(self):
 		try:			# --replace: an xfwm4 left by a copy of ours that crashed
@@ -1634,6 +1709,20 @@ class Session:
 			Keybinder.unbind('XF86HomePage')	# keybinder_unbind_all, as GI names it
 			self.home_bound = False
 
+	def bind_volume(self, on):
+		if Keybinder is None or on == self.volume_bound:
+			return
+		if on:
+			ok = [Keybinder.bind(k, lambda _k, what=what: self.volume.key(what))
+			      for k, what in self.VOLUME_KEYS.items()]
+			self.volume_bound = any(ok)
+			if not all(ok):
+				log("volume keys: can't take them all for the whole screen")
+		else:
+			for k in self.VOLUME_KEYS:
+				Keybinder.unbind(k)
+			self.volume_bound = False
+
 	def desktop_running(self):
 		d = self.desktop
 		if d is None:
@@ -1648,6 +1737,7 @@ class Session:
 		if self.desktop_running():
 			return True
 		self.bind_home(False)		# Xfce's own shortcut has it then
+		self.bind_volume(False)		# and the panel's volume plugin these
 		self.stop_wm()
 		env = dict(os.environ, NCPLUS_MEDIA_RESIDENT='1')
 		env.pop('NCPLUS_SESSION', None)
@@ -1659,6 +1749,7 @@ class Session:
 			self.desktop = None
 			self.start_wm()
 			self.bind_home(True)
+			self.bind_volume(True)
 			return False
 		log('desktop started')
 		return True
@@ -1671,6 +1762,7 @@ class Session:
 		log('desktop ended')
 		self.start_wm()
 		self.bind_home(True)
+		self.bind_volume(True)
 		self.app.bring_back()
 		threading.Thread(target=self.after_desktop, daemon=True).start()	# not in Home's way
 
@@ -1695,6 +1787,7 @@ class Session:
 
 	def stop(self):
 		self.bind_home(False)
+		self.bind_volume(False)
 		self.stop_wm()
 
 
@@ -1715,6 +1808,7 @@ class MediaCenter(Gtk.Application):
 		self.listings = {}		# folder -> (dirs, files), the last LISTINGS_KEPT listed
 		self.listing = 0		# bumped by each listing started and each page change
 		self.children = []		# programs we started (Terminal, ...): reaped by tick
+		self.kodi = None		# Kodi (Popen) while it runs, we hidden
 		self.session = None		# Session, in the Media Center session (--session)
 		self.hidden = False		# Exit: the window is hidden, we stay for the next Home
 		self.movie_t0 = 0		# when the movie started, for the no-picture check
@@ -2164,6 +2258,9 @@ class MediaCenter(Gtk.Application):
 		for name, path in self.conf['folders']:
 			rows.append(row_box('▸', name, path))
 			self.home_items.append(('folder', (name, path)))
+		if shutil.which(KODI[0]):
+			rows.append(row_box('◆', 'Kodi', 'its power menu\'s Exit comes back here'))
+			self.home_items.append(('kodi', None))
 		if shutil.which(TERMINAL[0]):
 			rows.append(row_box('⌨', 'Terminal', 'for a keyboard  ·  Home comes back here'))
 			self.home_items.append(('terminal', None))
@@ -2189,6 +2286,8 @@ class MediaCenter(Gtk.Application):
 		elif what == 'folder':
 			self.root = data
 			self.open_folder(data[1])
+		elif what == 'kodi':
+			self.open_kodi()
 		elif what == 'terminal':
 			self.open_terminal()
 		elif what == 'exit':
@@ -2204,6 +2303,38 @@ class MediaCenter(Gtk.Application):
 							      stdin=subprocess.DEVNULL, start_new_session=True))
 		except OSError as e:
 			self.toast("Can't start the terminal: %s" % (e.strerror or e))
+
+	def open_kodi(self):
+		"""Kodi full screen, we hidden: what plays stops (one player for the speakers and the
+		video plane at a time), and Home is Kodi's (its own Home screen) until it ends; then
+		tick brings us back. The volume keys stay ours, for the speakers' volume."""
+		if self.kodi is not None and self.kodi.poll() is None:
+			return
+		env = dict(os.environ)
+		env.pop('NCPLUS_SESSION', None)
+		try:
+			self.kodi = subprocess.Popen(KODI, cwd=os.path.expanduser('~'), env=env,
+						     stdin=subprocess.DEVNULL, start_new_session=True)
+		except OSError as e:
+			self.kodi = None
+			self.toast("Can't start Kodi: %s" % (e.strerror or e))
+			return
+		log('Kodi started')
+		self.stop_all()
+		self.show_home()
+		self.hidden = True
+		self.win.hide()
+		self.update_spectrum()
+		if self.session:
+			self.session.bind_home(False)
+
+	def kodi_ended(self):
+		log('Kodi ended with %s' % self.kodi.returncode)
+		self.kodi = None
+		if self.session and not self.session.desktop_running():
+			self.session.bind_home(True)
+		if self.hidden and not (self.session and self.session.desktop_running()):
+			self.bring_back()
 
 	def list_folder(self, path):
 		dirs, files = [], []
@@ -2867,6 +2998,8 @@ class MediaCenter(Gtk.Application):
 
 	def tick(self):
 		self.children = [c for c in self.children if c.poll() is None]
+		if self.kodi is not None and self.kodi.poll() is not None:
+			self.kodi_ended()
 		if self.session:
 			self.session.check()
 		self.update_spectrum()
@@ -2910,6 +3043,10 @@ class MediaCenter(Gtk.Application):
 		if key in BINDABLE:
 			self.colour_key(key)
 			return True
+		if key in ('volup', 'voldown', 'mute'):
+			if self.session:	# taken for the whole screen, unless Keybinder couldn't
+				self.session.volume.key(key)
+			return bool(self.session)	# on the desktop the panel's plugin has them
 		focus = win.get_focus()
 		in_bar = focus is not None and focus.get_parent() is self.bar
 		if in_bar and key in ('up', 'back'):

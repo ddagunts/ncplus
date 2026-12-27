@@ -17,8 +17,9 @@
 #   src/mainline/sgx/test/sgxflip.c       page flips on the panel (stop the desktop first)
 #   src/mainline/sgx/test/sgxupload.c     how fast CPU pixels reach the GPU
 #   src/mainline/sgx/wsegl/netcast_wsegl.c our EGL window-system module
+#   src/mainline/sgx/gbm/netcast_gbm.c    libgbm.so.1 on it, for Kodi's GBM windowing (kodi-gpu.sh)
 # Output: third_party/mainline/out/sgx/{pvrsrvkm.ko, sgxgltest, libpvrEWS_NullWSEGL.so,
-#         pvrtest.sh}: everything for <stick>/netcast/mainline/pvr/ except the TV's own
+#         libgbm.so.1, pvrtest.sh, kodi-gpu.sh}: everything for <stick>/netcast/mainline/pvr/ except the TV's own
 #         libraries (fire.sh copies those) and debs/.
 # The kernel must have CONFIG_MODULES=y.
 # SGX_FRESH=1: build from a new clone (third_party/mainline/sgx-fresh, replaced each time) with
@@ -76,10 +77,12 @@ if [ -x "$UCC" ]; then
 	"$UCC" -std=gnu99 -O2 -Wall -o "$OUT/sgxflip" "$SG/test/sgxflip.c" -ldl -lrt -lm -lpthread
 	"$UCC" -std=gnu99 -O2 -Wall -o "$OUT/sgxupload" "$SG/test/sgxupload.c" -ldl -lrt
 	"$UCC" -O2 -Wall -fPIC -shared -o "$OUT/libpvrEWS_NullWSEGL.so" "$SG/wsegl/netcast_wsegl.c" -ldl -lrt
+	"$UCC" -std=gnu99 -O2 -Wall -fPIC -shared -fvisibility=hidden -Wl,-soname,libgbm.so.1 \
+		-o "$OUT/libgbm.so.1" "$SG/gbm/netcast_gbm.c"
 else
 	echo "no $UCC: sgxgltest and the WSEGL not built" >&2
 fi
-cp "$SG/pvrtest.sh" "$OUT/"
+cp "$SG/pvrtest.sh" "$SG/gbm/kodi-gpu.sh" "$OUT/"
 
 # Debian trixie's armel C runtime, for debian.img builds without armel multiarch
 # (pvrtest.sh unpacks it). Pinned: hashes from the signed trixie index (13.8).

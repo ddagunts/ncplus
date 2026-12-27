@@ -19,7 +19,7 @@
 #
 # Desktop: Xfce on Xorg (modesetting on the mt5398_osd KMS driver, CPU rendering), lightdm
 # logs user tv (no password, passwordless sudo) in on vt7, to the Media Center session (the
-# Media Center and xfwm4 only; its Exit starts Xfce). Firefox ESR, swap on zram.
+# Media Center and xfwm4 only; its Exit starts Xfce). Firefox ESR, Kodi, swap on zram.
 # Video: Parole/GStreamer decode H.264 in hardware (mt5398-vdec) and show it full screen on
 # the video plane (mt5398-vplane) through the netcastsink plugin (src/mainline/gst).
 #
@@ -89,6 +89,11 @@ PKGS=(
 	# takes the remote's Home for the whole screen in its own session (no Xfce shortcuts there)
 	python3-gi gir1.2-gtk-3.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gvfs libglib2.0-bin
 	gir1.2-keybinder-3.0
+	# Kodi (the Media Center's Kodi entry, and the desktop's menu): OpenGL ES on Mesa's
+	# llvmpipe, the CPU, and video in software; the add-on repository, a Recommends (not its
+	# Spectrum visualizer: Kodi asks at every start whether to enable it); its settings and the
+	# remote's keys from the overlay (usr/share/kodi/system)
+	kodi kodi-repository-kodi
 	# Bluetooth keyboards: the kernel's modules (bluetooth, btusb, hidp, uhid) go to
 	# /usr/lib/modules from build-mainline.sh's out/modules; blueman = pairing from the panel.
 	# blueman-mechanism is disabled below: D-Bus starts it on first use, instead of 45 s of
