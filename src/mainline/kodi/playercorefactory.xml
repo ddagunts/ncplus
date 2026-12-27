@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ncplus: Debian's playercorefactory.xml, with one player and one rule added. Kodi's own
+     player decodes video on the CPU (in armel code: no NEON), too slow for HD; "ncplus" hands
+     a video file to kodi-video.py outside Kodi's root, which plays it as the Media Center
+     does: mt5398-vdec decodes H.264 and MPEG-2, netcastsink shows it on the video plane, and
+     the kernel switches the desktop plane (Kodi) off meanwhile. Local files (a path) and
+     http(s) only: Kodi's smb://, nfs://, pvr:// and plugin:// items keep Kodi's own player.
+     Music is Kodi's own (PAPlayer). -->
+<playercorefactory>
+  <players>
+    <player name="ncplus" type="ExternalPlayer" audio="false" video="true">
+      <filename>/usr/bin/python3</filename>
+      <args>-I /usr/local/lib/ncplus/kodi-play "{1}"</args>
+      <hidexbmc>false</hidexbmc>
+      <hideconsole>false</hideconsole>
+      <playcountminimumtime>120</playcountminimumtime>
+    </player>
+  </players>
+  <rules name="system rules">
+    <rule name="mms/udp" protocols="mms|mmsh|udp" player="VideoPlayer" />
+    <rule name="lastfm/shout" protocols="lastfm|shout" player="PAPlayer" />
+    <rule name="rtmp" protocols="rtmp" player="videodefaultplayer" />
+    <!-- VideoPlayer can play standard rtsp streams -->
+    <rule name="rtsp" protocols="rtsp" filetypes="!(rm|ra)"  player="PAPlayer" />
+    <!-- Internet streams -->
+    <rule name="streams" internetstream="true">
+      <rule name="aacp/sdp" mimetypes="audio/aacp|application/sdp" player="VideoPlayer" />
+      <rule name="mp2" mimetypes="application/octet-stream" filetypes="mp2" player="PAPlayer" />
+    </rule>
+    <!-- DVDs -->
+    <rule name="dvd" dvd="true" player="VideoPlayer" />
+    <rule name="discimage" discimage="true" game="false" player="VideoPlayer" />
+    <!-- ncplus: video files on the video plane (the path must start with / or http(s)://) -->
+    <rule name="ncplus video plane" video="true" filename="(/|https?://)" player="ncplus" />
+    <!-- Only VideoPlayer can handle these normally -->
+    <rule name="sdp/asf" filetypes="sdp|asf" player="VideoPlayer" />
+    <!-- Pass these to VideoPlayer as we do not know if they are audio or video -->
+    <rule name="nsv" filetypes="nsv" player="VideoPlayer" />
+    <!-- pvr radio channels should be played by VideoPlayer because they need buffering -->
+    <rule name="radio" filetypes="pvr" filename=".*/radio/.*" player="VideoPlayer" />
+  </rules>
+</playercorefactory>

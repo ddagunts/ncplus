@@ -269,11 +269,12 @@ sudo sh -c 'cd /run/pvr && LD_LIBRARY_PATH=/run/pvr ./sgxgltest -b'    # benchma
 which passes KMS buffers to `eglCreateWindowSurface` in a
 [`struct netcast_window`](src/mainline/sgx/wsegl/netcast_window.h).
 
-**Kodi on the GPU** (a proof of concept): an armel Kodi in its own root, with its GBM windowing on a small
-`libgbm` over the same window code, draws its interface at 1080p on the SGX544 (31 fps in the menus, a third
-of one core, against both cores on the CPU renderer). Sound and the remote work; video doesn't use the
-hardware yet. How to set it up and the measurements: [docs/sgx544.md](docs/sgx544.md#kodi-on-the-gpu-proof-of-concept),
-[`kodi-gpu.sh`](src/mainline/sgx/gbm/kodi-gpu.sh).
+**Kodi on the GPU**: the Media Center's Kodi entry runs an armel Kodi in its own root (`kodi.img` on the
+stick, from `third_party/build-kodi.sh`), whose GBM windowing draws through a small `libgbm` over the same
+window code: 1080p at 31 fps in the menus, a third of one core, against both cores on the CPU renderer.
+Films go to the hardware decoder and the video plane, as in the Media Center; music plays in Kodi. How it
+works and the measurements: [docs/sgx544.md](docs/sgx544.md#kodi-on-the-gpu),
+[`ncplus-kodi`](src/mainline/debian/overlay/usr/local/sbin/ncplus-kodi).
 
 ## Building
 
@@ -286,7 +287,8 @@ third_party/build-mainline.sh                 # Linux (version in src/mainline/k
 src/mainline/gst/build.sh                     # netcastsink (GStreamer sink for the video plane)
 src/mainline/gst/build-v4l2codecs.sh          # GStreamer's hardware decoder plugin, with fixes
 TMPDIR=/var/tmp third_party/build-debian.sh   # Debian 13 root image
-third_party/build-sgx.sh                      # GPU module and tests
+TMPDIR=/var/tmp third_party/build-kodi.sh     # Kodi's armel root image
+third_party/build-sgx.sh                      # GPU module, tests, libgbm
 make -C src                                   # tools for LG's system
 build/package-debian.sh                       # -> dist/netcast-debian.zip
 ```

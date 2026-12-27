@@ -19,7 +19,9 @@
 #
 # Desktop: Xfce on Xorg (modesetting on the mt5398_osd KMS driver, CPU rendering), lightdm
 # logs user tv (no password, passwordless sudo) in on vt7, to the Media Center session (the
-# Media Center and xfwm4 only; its Exit starts Xfce). Firefox ESR, Kodi, swap on zram.
+# Media Center and xfwm4 only; its Exit starts Xfce). Firefox ESR, swap on zram.
+# Kodi is not in this image: it is armel, in its own (third_party/build-kodi.sh -> kodi.img),
+# drawn by the SGX544; the Media Center's Kodi entry runs it (ncplus-kodi).
 # Video: Parole/GStreamer decode H.264 in hardware (mt5398-vdec) and show it full screen on
 # the video plane (mt5398-vplane) through the netcastsink plugin (src/mainline/gst).
 #
@@ -89,11 +91,6 @@ PKGS=(
 	# takes the remote's Home for the whole screen in its own session (no Xfce shortcuts there)
 	python3-gi gir1.2-gtk-3.0 gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 gvfs libglib2.0-bin
 	gir1.2-keybinder-3.0
-	# Kodi (the Media Center's Kodi entry, and the desktop's menu): OpenGL ES on Mesa's
-	# llvmpipe, the CPU, and video in software; the add-on repository, a Recommends (not its
-	# Spectrum visualizer: Kodi asks at every start whether to enable it); its settings and the
-	# remote's keys from the overlay (usr/share/kodi/system)
-	kodi kodi-repository-kodi
 	# Bluetooth keyboards: the kernel's modules (bluetooth, btusb, hidp, uhid) go to
 	# /usr/lib/modules from build-mainline.sh's out/modules; blueman = pairing from the panel.
 	# blueman-mechanism is disabled below: D-Bus starts it on first use, instead of 45 s of
@@ -166,7 +163,7 @@ mmdebstrap --mode=unshare --variant=minbase --architectures=armhf,armel \
 	--customize-hook="upload '$TOP/src/mainline/debian/panel-volume.sh' /tmp/panel-volume.sh" \
 	--customize-hook='sh "$1/tmp/panel-volume.sh" "$1/etc/xdg/xfce4/panel/default.xml" && rm "$1/tmp/panel-volume.sh"' \
 	--customize-hook='chmod 440 "$1/etc/sudoers.d/tv"' \
-	--customize-hook='chroot "$1" useradd -m -u 1000 -U -G video,input,render,sudo -s /bin/bash tv && chroot "$1" passwd -dq tv' \
+	--customize-hook='chroot "$1" useradd -m -u 1000 -U -G video,input,render,audio,sudo -s /bin/bash tv && chroot "$1" passwd -dq tv' \
 	--customize-hook='grep -q "^tv:" "$1/etc/subuid" 2>/dev/null || chroot "$1" usermod --add-subuids 100000-165535 --add-subgids 100000-165535 tv' \
 	--customize-hook='rm -f "$1"/etc/ssh/ssh_host_*' \
 	--customize-hook='echo "en_US.UTF-8 UTF-8" > "$1/etc/locale.gen" && chroot "$1" locale-gen' \

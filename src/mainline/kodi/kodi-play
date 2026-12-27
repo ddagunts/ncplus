@@ -1,0 +1,38 @@
+#!/usr/bin/python3 -I
+"""kodi-play FILE: Kodi's external player for video (playercorefactory.xml, player "ncplus").
+
+Kodi's root has no hardware decoder or video plane of its own: this hands FILE to
+kodi-video.py, which ncplus-kodi runs outside the root (the image's armhf GStreamer:
+mt5398-vdec, netcastsink), over the socket below, and waits until it has finished. The remote
+is kodi-video.py's meanwhile (it grabs it), so Kodi sees no keys until the film ends.
+"""
+import socket
+import sys
+
+SOCK = '/run/ncplus-kodi/video.sock'
+
+
+def main():
+	if len(sys.argv) != 2:
+		print('usage: kodi-play FILE', file=sys.stderr)
+		return 2
+	s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+	try:
+		s.connect(SOCK)
+	except OSError as e:
+		print('kodi-play: no video player at %s: %s' % (SOCK, e.strerror or e), file=sys.stderr)
+		return 1
+	s.sendall(sys.argv[1].encode('utf-8', 'surrogateescape') + b'\n')
+	reply = b''
+	while not reply.endswith(b'\n'):
+		d = s.recv(4096)
+		if not d:
+			break
+		reply += d
+	reply = reply.decode('utf-8', 'replace').strip()
+	print('kodi-play:', reply or 'the player went away', file=sys.stderr)
+	return 0 if reply in ('end', 'stopped') else 1
+
+
+if __name__ == '__main__':
+	sys.exit(main())

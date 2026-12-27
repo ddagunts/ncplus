@@ -1,0 +1,8 @@
+<!-- ncplus: Kodi's dirty-region algorithm 3, its default, said here so it stays: redraw the
+     whole screen when anything changes, and nothing when idle. 1 and 2 would ask EGL for
+     preserved buffers, which LG's EGL (the SGX544's) doesn't offer: Kodi wouldn't start. -->
+<advancedsettings version="1.0">
+  <gui>
+    <algorithmdirtyregions>3</algorithmdirtyregions>
+  </gui>
+</advancedsettings>

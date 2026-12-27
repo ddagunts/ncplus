@@ -11,9 +11,10 @@
 #   third_party/build-mainline.sh  -> third_party/mainline/out/{Image, mt5398-lg-netcast.dtb}
 #   third_party/build-debian.sh    -> third_party/mainline/out/debian.img (build it without
 #                                     NETCAST_SSH_KEY: a release image carries no keys)
+#   third_party/build-kodi.sh      -> third_party/mainline/out/kodi.img (Kodi's armel root)
 #   third_party/build-deps.sh kmod -> src/kmod/nckexec.ko
-#   third_party/build-sgx.sh       -> third_party/mainline/out/sgx/ (GPU test: pvrsrvkm.ko,
-#                                     sgxgltest, our WSEGL, pvrtest.sh; no LG files)
+#   third_party/build-sgx.sh       -> third_party/mainline/out/sgx/ (the GPU: pvrsrvkm.ko,
+#                                     sgxgltest, our WSEGL and libgbm, pvrtest.sh; no LG files)
 #   make -C src (the tools below)  -> src/out/
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,8 +31,8 @@ KSTRIP="$TOP/third_party/kernel/armv7-eabihf--glibc--stable-2018.11-1/bin/arm-li
 DEBUGFS=$(command -v debugfs || echo /usr/sbin/debugfs)
 
 make -C src $(for t in $TOOLS; do printf 'out/%s ' "$t"; done) out/run-app.sh >/dev/null
-PVR="pvrsrvkm.ko sgxgltest libpvrEWS_NullWSEGL.so pvrtest.sh"
-for f in "$MO/Image" "$MO/mt5398-lg-netcast.dtb" "$MO/debian.img" "$TOP/src/kmod/nckexec.ko" \
+PVR="pvrsrvkm.ko sgxgltest libpvrEWS_NullWSEGL.so libgbm.so.1 pvrtest.sh"
+for f in "$MO/Image" "$MO/mt5398-lg-netcast.dtb" "$MO/debian.img" "$MO/kodi.img" "$TOP/src/kmod/nckexec.ko" \
 	$(for f in $PVR; do echo "$MO/sgx/$f"; done); do
 	[ -s "$f" ] || { echo "missing $f (see the header of this script)" >&2; exit 1; }
 done
@@ -45,15 +46,15 @@ fi
 rm -rf "$S" "$ZIP"
 mkdir -p "$P/mainline" "$P/tools" "$P/LICENSES"
 cp "$TOP/src/mainline/fire.sh" "$MO/Image" "$MO/mt5398-lg-netcast.dtb" \
-	"$MO/debian.img" "$P/mainline/"
+	"$MO/debian.img" "$MO/kodi.img" "$P/mainline/"
 "$KSTRIP" --strip-debug -o "$P/mainline/nckexec.ko" "$TOP/src/kmod/nckexec.ko"
 for t in $TOOLS; do cp "$TOP/src/out/$t" "$P/tools/" && "$STRIP" "$P/tools/$t"; done
 cp "$TOP/src/out/run-app.sh" "$P/tools/"
-# GPU (SGX544) test files. LG's own GPU libraries are not in the package: fire.sh copies
-# them from the TV into mainline/pvr/lib.
+# The GPU (SGX544): its driver, test, and what Kodi draws with. LG's own GPU libraries are not
+# in the package: fire.sh copies them from the TV into mainline/pvr/lib.
 mkdir -p "$P/mainline/pvr"
 for f in $PVR; do cp "$MO/sgx/$f" "$P/mainline/pvr/"; done
-"$STRIP" "$P/mainline/pvr/sgxgltest" "$P/mainline/pvr/libpvrEWS_NullWSEGL.so"
+"$STRIP" "$P/mainline/pvr/sgxgltest" "$P/mainline/pvr/libpvrEWS_NullWSEGL.so" "$P/mainline/pvr/libgbm.so.1"
 # The user's own authorized_keys, wifi.conf and rc.local live at the root of the stick, outside
 # the netcast folder, so a newer package can replace that folder whole. Only the examples are
 # in the zip, at its root (Debian still reads netcast/mainline/{authorized_keys,wifi.conf},
@@ -72,7 +73,8 @@ cp /usr/share/common-licenses/LGPL-2.1 "$P/LICENSES/glibc-LGPL-2.1.txt"
 cp "$TOP/third_party/mainline/firmware/wireless-regdb-LICENSE" "$P/LICENSES/wireless-regdb-ISC.txt"
 cat "$(ls -d "$TOP"/third_party/sgx-km "$TOP"/third_party/mainline/sgx-fresh 2>/dev/null | head -1)/MIT-COPYING" \
 	> "$P/LICENSES/PowerVR-DDK-kernel-MIT.txt"
-"$DEBUGFS" -R "cat /var/lib/dpkg/status" "$MO/debian.img" 2>/dev/null | python3 -I -c '
+pkglist() {
+	"$DEBUGFS" -R "cat /var/lib/dpkg/status" "$MO/$1" 2>/dev/null | python3 -I -c '
 import sys
 pkgs, cur = [], {}
 for line in sys.stdin.read().splitlines() + [""]:
@@ -84,12 +86,15 @@ for line in sys.stdin.read().splitlines() + [""]:
     elif not line[0].isspace() and ":" in line:
         k, v = line.split(":", 1)
         cur[k] = v.strip()
-print("Debian packages in mainline/debian.img (binary package, version, source package, source version).")
+print("Debian packages in mainline/%s (binary package, version, source package, source version)." % sys.argv[1])
 print("The sources: https://snapshot.debian.org/package/<source>/<source version>/ or apt-get source.")
 print()
 for p in sorted(pkgs):
     print("%-40s %-32s %s %s" % p)
-' > "$P/LICENSES/debian-packages.txt"
+' "$1"
+}
+pkglist debian.img > "$P/LICENSES/debian-packages.txt"
+pkglist kodi.img > "$P/LICENSES/kodi-packages.txt"
 cat > "$P/LICENSES/NOTICE.txt" <<EOF
 Source code for everything in this package: https://github.com/ddagunts/ncplus (version $VERSION).
 
@@ -115,13 +120,19 @@ mainline/debian.img
                  as modules: rtw88/rtw8822b_fw.bin (Realtek; LICENCE.rtlwifi_firmware.txt beside
                  it) and brcm/brcmfmac43236b.bin 5.90.188.22 (Broadcom, the TV's built-in Wi-Fi;
                  LICENCE.broadcom_bcm43xx beside it), redistributable, not open source.
+mainline/kodi.img
+                 Kodi's root: Debian 13 "trixie" armel, Kodi and what it needs, unmodified Debian
+                 packages (each under its own licence: /usr/share/doc/*/copyright in the image;
+                 list and versions in kodi-packages.txt), and this project's Kodi settings and
+                 kodi-play (src/mainline/kodi/); built by third_party/build-kodi.sh.
 mainline/pvr/pvrsrvkm.ko
                  The PowerVR SGX services kernel module: Imagination Technologies' DDK 1.9 as
                  released by Texas Instruments (git.ti.com/graphics/omap5-sgx-ddk-linux, tag
                  TI_LINUX_OMAP_SGX_DDK_1.9_2253347), Dual MIT/GPL-2.0
                  (PowerVR-DDK-kernel-MIT.txt, Linux-GPL-2.0.txt), with this project's patches
                  and MT5398 system layer (src/mainline/sgx/); built by third_party/build-sgx.sh.
-mainline/pvr/sgxgltest, mainline/pvr/libpvrEWS_NullWSEGL.so, mainline/pvr/pvrtest.sh
+mainline/pvr/sgxgltest, mainline/pvr/libpvrEWS_NullWSEGL.so, mainline/pvr/libgbm.so.1,
+                 mainline/pvr/pvrtest.sh
                  This project (MIT, ncplus-MIT.txt), src/mainline/sgx/.
 mainline/fire.sh, tools/*
                  This project (MIT, ncplus-MIT.txt). The tools are statically linked with the
@@ -180,7 +191,7 @@ Boot
 
 Updating
   From Debian: Applications > System > Check for Updates, or "netcast-update". It downloads the release,
-  checks its signature and unpacks it beside "netcast" as "netcast.new" (about 4 GB free needed); the next
+  checks its signature and unpacks it beside "netcast" as "netcast.new" (about 5 GB free needed); the next
   fire.sh run swaps them and keeps "netcast.old" ("netcast-update --rollback" goes back).
   By hand: delete the "netcast" folder and unzip the new release.
   Either way the files at the root of the stick stay: your settings, the TV's SSH host keys
@@ -200,6 +211,11 @@ Using Debian
     colours = F1-F4. Power shuts Debian down to standby; three presses within 30 s force it off.
   - The Media Center (music and movies, for the remote) starts at boot, without the desktop; Blue or Exit
     starts the desktop, Home comes back. Terminal in its top menu opens a terminal (for a keyboard).
+  - Kodi, also in the Media Center's top menu, drawn by the TV's GPU. It needs LG's GPU libraries, which
+    fire.sh copies from the TV (netcast/mainline/pvr/lib); without them the entry isn't shown. It takes
+    about 40 s to start. Films play on the TV's video decoder, as in the Media Center: OK pauses, Left/Right
+    10 s, Down/Up 60 s, Back stops; nothing is shown over the film. Music plays in Kodi. Its power menu's
+    Exit goes back to the Media Center.
   - Back to LG's system: "sudo reboot" (~1 min), which starts Linux again unless the stick has noautostart.
 
 What works
@@ -215,9 +231,9 @@ Not working
   HDMI sound and other HDMI modes, interlaced video, hardware decoding of codecs other than H.264 and MPEG-2, GPU
   acceleration of the desktop.
 
-GPU test (for developers)
+GPU (for developers)
   The PowerVR SGX544 runs under Debian with LG's own OpenGL ES libraries, which fire.sh copies from the TV
-  into netcast/mainline/pvr/lib (they are not in this package). As root in Debian:
+  into netcast/mainline/pvr/lib (they are not in this package). Kodi draws with it. A test, as root:
       sh /mnt/stick/netcast/mainline/pvr/pvrtest.sh
   It renders off-screen; results go to pvrtest.log and frame.ppm beside it. An empty file
   netcast/mainline/pvrtest runs it at every boot.

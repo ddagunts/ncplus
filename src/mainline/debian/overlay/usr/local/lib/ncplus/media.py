@@ -27,9 +27,11 @@ nothing of this window shows over a movie); music goes to PipeWire.
 Live TV: the channels ncplus-tvscan (tvscan.py) found, played by playbin as dvb://<name>
 (dvbbasebin, which reads the same channel list); MPEG-2 is decoded by mt5398-vdec too.
 
-Kodi: the top menu's Kodi entry starts it (Debian's kodi, drawn by the CPU through Mesa, as
-the desktop is; video is decoded in software) and hides us; when it ends (its power menu's
-Exit) we come back. Home is Kodi's own meanwhile.
+Kodi: the top menu's Kodi entry starts it (ncplus-kodi, through sudo: Debian's armel Kodi
+in its own root, kodi.img on the stick, drawn by the SGX544 on vt8; video files go to
+kodi-video.py, the hardware decoder and the video plane) and hides us; when it ends (its power
+menu's Exit) we come back. The entry shows when the stick has kodi.img and the GPU's files
+(pvr/libgbm.so.1, and pvr/lib from fire.sh). Kodi has the remote meanwhile, Home included.
 
 HDMI n: mt5398-vplane shows the input on the video plane itself (its sysfs "hdmi", writable by
 group video through a udev rule), the desktop off; Back leaves. No sound from HDMI yet.
@@ -97,7 +99,9 @@ ART_DIR = os.path.join(CACHE, 'art')	# album art at ART px, so a share's 3000 px
 ART_KEEP = 400			# pictures kept there, the most recently used
 LISTINGS_KEPT = 32		# folders whose listing is kept, so Back shows the folder at once
 TERMINAL = ['xfce4-terminal', '--maximize', '--font=DejaVu Sans Mono 16']	# read from the sofa
-KODI = ['kodi']
+KODI = ['sudo', '-n', '/usr/local/sbin/ncplus-kodi']
+KODI_NEEDS = ['/mnt/stick/netcast/mainline/kodi.img', '/mnt/stick/netcast/mainline/pvr/libgbm.so.1',
+	      '/mnt/stick/netcast/mainline/pvr/lib/libsrv_um.so']	# LG's GPU libraries (fire.sh)
 VOLUME_STEP = 5			# % a volume key moves, as the panel's volume plugin does
 ART = 440			# album art, pixels square
 IMAGE_EXT = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'}
@@ -1809,6 +1813,7 @@ class MediaCenter(Gtk.Application):
 		self.listing = 0		# bumped by each listing started and each page change
 		self.children = []		# programs we started (Terminal, ...): reaped by tick
 		self.kodi = None		# Kodi (Popen) while it runs, we hidden
+		self.kodi_started = 0
 		self.session = None		# Session, in the Media Center session (--session)
 		self.hidden = False		# Exit: the window is hidden, we stay for the next Home
 		self.movie_t0 = 0		# when the movie started, for the no-picture check
@@ -2258,7 +2263,7 @@ class MediaCenter(Gtk.Application):
 		for name, path in self.conf['folders']:
 			rows.append(row_box('▸', name, path))
 			self.home_items.append(('folder', (name, path)))
-		if shutil.which(KODI[0]):
+		if all(os.path.exists(f) for f in KODI_NEEDS + KODI[2:]):
 			rows.append(row_box('◆', 'Kodi', 'its power menu\'s Exit comes back here'))
 			self.home_items.append(('kodi', None))
 		if shutil.which(TERMINAL[0]):
@@ -2307,19 +2312,23 @@ class MediaCenter(Gtk.Application):
 	def open_kodi(self):
 		"""Kodi full screen, we hidden: what plays stops (one player for the speakers and the
 		video plane at a time), and Home is Kodi's (its own Home screen) until it ends; then
-		tick brings us back. The volume keys stay ours, for the speakers' volume."""
+		tick brings us back. It is on vt8, so X (we) gets no keys meanwhile: Kodi has the
+		remote, the volume keys too (Kodi's own volume)."""
 		if self.kodi is not None and self.kodi.poll() is None:
 			return
 		env = dict(os.environ)
 		env.pop('NCPLUS_SESSION', None)
 		try:
-			self.kodi = subprocess.Popen(KODI, cwd=os.path.expanduser('~'), env=env,
-						     stdin=subprocess.DEVNULL, start_new_session=True)
+			with open(LOG, 'ab') as out:	# ncplus-kodi's and kodi-video.py's messages
+				self.kodi = subprocess.Popen(KODI, cwd=os.path.expanduser('~'), env=env,
+							     stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+							     start_new_session=True)
 		except OSError as e:
 			self.kodi = None
 			self.toast("Can't start Kodi: %s" % (e.strerror or e))
 			return
 		log('Kodi started')
+		self.kodi_started = time.monotonic()
 		self.stop_all()
 		self.show_home()
 		self.hidden = True
@@ -2329,8 +2338,12 @@ class MediaCenter(Gtk.Application):
 			self.session.bind_home(False)
 
 	def kodi_ended(self):
-		log('Kodi ended with %s' % self.kodi.returncode)
+		rc = self.kodi.returncode
+		log('Kodi ended with %s' % rc)
 		self.kodi = None
+		if rc and time.monotonic() - self.kodi_started < 120:
+			GLib.timeout_add(1500, lambda: self.toast("Kodi didn't start (%s). Details: "
+								 "~/.cache/ncplus/media.log" % rc, 8) and False)
 		if self.session and not self.session.desktop_running():
 			self.session.bind_home(True)
 		if self.hidden and not (self.session and self.session.desktop_running()):

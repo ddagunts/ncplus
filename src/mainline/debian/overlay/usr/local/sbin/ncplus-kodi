@@ -1,0 +1,116 @@
+#!/bin/sh
+# ncplus-kodi: Kodi, drawn by the SGX544. The Media Center's Kodi entry runs it (sudo); by hand:
+#
+#   sudo ncplus-kodi            # Kodi on vt8 until it quits, then back to the desktop (vt7)
+#
+# Kodi is Debian's armel build, in its own root: <stick>/netcast/mainline/kodi.img
+# (third_party/build-kodi.sh), mounted read-only. LG's GPU libraries are soft-float, so an
+# armhf Kodi can't load them, and kodi:armel can't sit beside the image's armhf Python.
+# It runs with --windowing=gbm, on:
+#   - LG's EGL and GLES (/run/pvr, which pvrtest.sh fills from the stick's pvr/lib, copied
+#     from the TV by fire.sh), under the names Debian's Kodi links (libEGL.so.1, libGLESv2.so.2);
+#   - our libgbm.so.1 (src/mainline/sgx/gbm/netcast_gbm.c) and WSEGL (netcast_wsegl.c), both
+#     in the stick's pvr/: Kodi's gbm_surface is a netcast_window, rendered into by the GPU,
+#     flipped onto the panel by Kodi itself.
+# Video files go to kodi-video.py (started here, outside the root, as the desktop user), which
+# plays them on the hardware decoder and the video plane; Kodi plays music itself.
+# Sound: Kodi's PulseAudio output, to pipewire-pulse.
+# Kodi needs DRM master, which Xorg holds while its VT (7) is in front: switching to vt8
+# makes Xorg drop it, and back to vt7 gives the desktop back.
+# Env: KODI_IMG (the image), KODI_ROOT (a root directory instead, for trying one out),
+# KODI_USER (tv), NETCAST_GBM_DEBUG / NETCAST_WSEGL_DEBUG (=1: the shims' logs).
+set -eu
+STICK=/mnt/stick
+P=$STICK/netcast/mainline/pvr
+IMG=${KODI_IMG:-$STICK/netcast/mainline/kodi.img}
+R=/run/ncplus-kodi		# our run directory, which Kodi's root shares through /run
+ROOT=${KODI_ROOT:-/var/lib/ncplus-kodi}	# not under a directory bound into it
+L=/run/pvr
+U=${KODI_USER:-tv}
+VT=8
+
+say() { echo "ncplus-kodi: $*" >&2; }
+[ "$(id -u)" = 0 ] || { say "run as root"; exit 1; }
+if [ -z "${KODI_ROOT:-}" ]; then
+	[ -f "$IMG" ] || { say "no $IMG"; exit 1; }
+fi
+[ -f "$P/libgbm.so.1" ] || { say "no $P/libgbm.so.1"; exit 1; }
+pgrep -x kodi.bin >/dev/null && { say "Kodi is already running"; exit 1; }
+
+# the GPU: driver, microkernel, LG's libraries in /run/pvr
+[ -c /dev/pvrsrvkm ] || sh "$P/pvrtest.sh" >/dev/null
+[ -c /dev/pvrsrvkm ] || { say "the GPU didn't start: $P/pvrtest.log"; exit 1; }
+chgrp video /dev/pvrsrvkm && chmod 660 /dev/pvrsrvkm	# the module makes it root's only
+cp "$P/libpvrEWS_NullWSEGL.so" "$L/"		# our WSEGL (the visual IDs Kodi picks a config by)
+
+uid=$(id -u "$U") gid=$(id -g "$U") groups=$(id -G "$U" | tr ' ' ,)
+home=$(getent passwd "$U" | cut -d: -f6)
+mkdir -p "$ROOT" "$R/gpu"
+chown "$uid:$gid" "$R"
+
+# what Kodi reaches outside its root; PipeWire's client settings and the time zones are the
+# image's (the root has the armel PipeWire library, not its config package, and no tzdata)
+MOUNTS="dev proc sys run tmp home mnt usr/share/pipewire usr/share/zoneinfo"
+GPU=usr/local/lib/netcast-gpu	# in the root: libgbm, the EGL/GLES names
+vt() { if command -v chvt >/dev/null; then chvt "$1"; else busybox chvt "$1"; fi; }	# no kbd
+# afterwards, however it ends: the player gone, the desktop back, the mounts gone
+player=
+cleanup() {
+	[ -z "$player" ] || kill "$player" 2>/dev/null || true
+	vt 7
+	for d in $GPU $MOUNTS; do
+		! mountpoint -q "$ROOT/$d" || umount -R "$ROOT/$d"
+	done
+	[ -n "${KODI_ROOT:-}" ] || ! mountpoint -q "$ROOT" || umount "$ROOT"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
+[ -n "${KODI_ROOT:-}" ] || mountpoint -q "$ROOT" || mount -o ro,loop "$IMG" "$ROOT"
+[ -x "$ROOT/usr/lib/arm-linux-gnueabi/kodi/kodi.bin" ] || { say "no armel Kodi in $ROOT"; exit 1; }
+rm -f "$R/gpu"/*
+cp "$P/libgbm.so.1" "$R/gpu/"
+ln -s /run/pvr/libEGL.so.1.4 "$R/gpu/libEGL.so.1"
+ln -s /run/pvr/libGLESv2.so.2.0 "$R/gpu/libGLESv2.so.2"
+mount --bind "$R/gpu" "$ROOT/$GPU"
+# the root's /etc/localtime links here: the TV's zone (Kodi wants its name, from the path)
+tz=$(readlink -f /etc/localtime)
+case $tz in */zoneinfo/*) ;; *) tz=/usr/share/zoneinfo/Etc/UTC ;; esac
+ln -sfn "$tz" "$R/localtime"
+for d in $MOUNTS; do
+	mountpoint -q "$ROOT/$d" || { mount --rbind "/$d" "$ROOT/$d" && mount --make-rslave "$ROOT/$d"; }
+done	# rslave: unmounting them afterwards mustn't unmount /dev/pts and the like outside
+
+# Kodi's sources, the first time: the Media Center's (the shares, the drives)
+src="$home/.kodi/userdata/sources.xml"
+if [ ! -e "$src" ]; then
+	setpriv --reuid="$uid" --regid="$gid" --init-groups sh -c '
+		mkdir -p "$(dirname "$1")" && cat > "$1" <<EOF
+<sources>
+  <video><default pathversion="1"></default>
+    <source><name>Shares</name><path pathversion="1">/mnt/share/</path><allowsharing>true</allowsharing></source>
+    <source><name>Drives</name><path pathversion="1">/mnt/</path><allowsharing>true</allowsharing></source>
+  </video>
+  <music><default pathversion="1"></default>
+    <source><name>Shares</name><path pathversion="1">/mnt/share/</path><allowsharing>true</allowsharing></source>
+    <source><name>Drives</name><path pathversion="1">/mnt/</path><allowsharing>true</allowsharing></source>
+  </music>
+</sources>
+EOF' sh "$src" || true
+fi
+
+ENV="HOME=$home USER=$U LANG=C.UTF-8 PATH=/usr/sbin:/usr/bin:/sbin:/bin XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus"
+# the video player, outside the root (the image's GStreamer)
+env -i $ENV setpriv --reuid="$uid" --regid="$gid" --groups="$groups" \
+	python3 -I /usr/local/lib/ncplus/kodi-video.py "$R/video.sock" </dev/null &
+player=$!
+
+vt $VT
+rc=0
+env -i $ENV LD_LIBRARY_PATH=/$GPU:/run/pvr \
+	${NETCAST_GBM_DEBUG:+NETCAST_GBM_DEBUG=1} ${NETCAST_WSEGL_DEBUG:+NETCAST_WSEGL_DEBUG=1} \
+	chroot "$ROOT" setpriv --reuid="$uid" --regid="$gid" --groups="$groups" \
+	/usr/lib/arm-linux-gnueabi/kodi/kodi.bin --windowing=gbm --audio-backend=pulseaudio "$@" \
+	</dev/null || rc=$?
+say "Kodi ended with $rc"
+exit $rc
