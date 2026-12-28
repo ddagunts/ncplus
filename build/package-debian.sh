@@ -15,6 +15,9 @@
 #   third_party/build-deps.sh kmod -> src/kmod/nckexec.ko
 #   third_party/build-sgx.sh       -> third_party/mainline/out/sgx/ (the GPU: pvrsrvkm.ko,
 #                                     sgxgltest, our WSEGL and libgbm, pvrtest.sh; no LG files)
+#   third_party/build-sgx-open.sh  -> third_party/mainline/out/sgx-open/ (optional: the open GPU
+#                                     stack on trial, rc.local's gpu_driver open; left out if
+#                                     not built)
 #   make -C src (the tools below)  -> src/out/
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -55,6 +58,16 @@ cp "$TOP/src/out/run-app.sh" "$P/tools/"
 mkdir -p "$P/mainline/pvr"
 for f in $PVR; do cp "$MO/sgx/$f" "$P/mainline/pvr/"; done
 "$STRIP" "$P/mainline/pvr/sgxgltest" "$P/mainline/pvr/libpvrEWS_NullWSEGL.so" "$P/mainline/pvr/libgbm.so.1"
+# The open GPU stack, on trial (rc.local's "gpu_driver open"; the DDK stack above stays the
+# default): powervr_sgx and its DRM helpers, the open microkernel, Mesa for Kodi's armel root.
+SGX_OPEN=0
+if [ -s "$MO/sgx-open/powervr_sgx.ko" ] && [ -s "$MO/sgx-open/armel/libgbm.so.1" ]; then
+	SGX_OPEN=1
+	cp -r "$MO/sgx-open" "$P/mainline/sgx-open"
+	rm -f "$P/mainline/sgx-open"/*.log "$P/mainline/sgx-open"/*.ppm
+else
+	echo "note: no $MO/sgx-open (third_party/build-sgx-open.sh): the open GPU stack is left out" >&2
+fi
 # The user's own authorized_keys, wifi.conf and rc.local live at the root of the stick, outside
 # the netcast folder, so a newer package can replace that folder whole. Only the examples are
 # in the zip, at its root (Debian still reads netcast/mainline/{authorized_keys,wifi.conf},
@@ -93,6 +106,9 @@ for p in sorted(pkgs):
     print("%-40s %-32s %s %s" % p)
 ' "$1"
 }
+if [ $SGX_OPEN = 1 ]; then
+	cp "$MO/sgx-open-licenses/powervr_sgx-MIT.txt" "$MO/sgx-open-licenses/Mesa-license.rst" "$P/LICENSES/"
+fi
 pkglist debian.img > "$P/LICENSES/debian-packages.txt"
 pkglist kodi.img > "$P/LICENSES/kodi-packages.txt"
 cat > "$P/LICENSES/NOTICE.txt" <<EOF
@@ -255,6 +271,38 @@ Tools for LG's system (in tools/, over telnet)
 Source code and licences: LICENSES/NOTICE.txt.
 EOF
 sed -i "s/@KV@/$KV/" "$P/README.txt"
+if [ $SGX_OPEN = 1 ]; then
+	cat >> "$P/LICENSES/NOTICE.txt" <<'EOF'
+mainline/sgx-open/powervr_sgx.ko
+                 powervr_sgx, the open PowerVR SGX DRM driver (github.com/The1TrueJoe/powervr_sgx,
+                 GPL-2.0-only, Linux-GPL-2.0.txt), with this project's MT5398 changes
+                 (src/mainline/sgx-open/patches/); built by third_party/build-sgx-open.sh.
+mainline/sgx-open/{gpu-sched,drm_exec,drm_gpuvm,drm_shmem_helper}.ko
+                 Linux's DRM helpers, from the kernel above (GPL-2.0, Linux-GPL-2.0.txt).
+mainline/sgx-open/sgx544mp1_ukernel.bin
+                 The open SGX microkernel from the same project (MIT, powervr_sgx-MIT.txt), built
+                 for one core.
+mainline/sgx-open/armel/
+                 Mesa 26.2.5 (mesa3d.org; MIT and the other licences in Mesa-license.rst) with that
+                 project's sgx driver and patches (MIT, powervr_sgx-MIT.txt).
+mainline/sgx-open/sgxopen.sh
+                 This project (MIT, ncplus-MIT.txt), src/mainline/sgx-open/.
+EOF
+	python3 -I - "$P/README.txt" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+anchor = "  netcast/mainline/pvrtest runs it at every boot.\n"
+assert s.count(anchor) == 1
+s = s.replace(anchor, anchor + """  On trial: an open driver (powervr_sgx and Mesa, netcast/mainline/sgx-open), which needs none of LG's
+  libraries. "gpu_driver open" in rc.local draws Kodi with it; LG's stays the default. One driver a boot
+  (no netcast/mainline/pvrtest with it). A test, as root:
+      sh /mnt/stick/netcast/mainline/sgx-open/sgxopen.sh test
+  Results go to sgxopen.log beside it.
+""")
+open(p, "w").write(s)
+PY
+fi
 
 # --- zip (plain files for FAT; debian.img is > 2 GB, so the archive is ZIP64) ---
 python3 -I - "$S" "$ZIP" <<'PY'

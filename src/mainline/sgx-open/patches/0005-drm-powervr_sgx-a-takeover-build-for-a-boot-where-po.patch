@@ -1,0 +1,202 @@
+From da40eabf00f0fb9206d0117ea95354522976892c Mon Sep 17 00:00:00 2001
+From: Dmitry Dagunts <ddagunts@gmail.com>
+Date: Sun, 27 Dec 2026 23:09:27 -0500
+Subject: [PATCH 5/7] drm/powervr_sgx: a takeover build, for a boot where
+ powervr_sgx is wedged
+
+After an oops in one of powervr_sgx's kernel threads the module can't
+be unloaded or unbound, and on a TV a reboot can mean someone at the
+power switch. Built with -DPVRSGX_TAKEOVER=1 (as powervr_sgx_t), the
+driver registers under another name with no OF match table, frees the
+wedged instance's interrupt handler, and binds a new platform device on
+the GPU's node through driver_override. It maps the registers without
+requesting them, as the wedged instance still holds the region.
+
+Load it once a boot and never unload it: the dead thread holds DRM's
+global unplug SRCU, so any drm_dev_unplug() on that boot waits forever,
+the takeover's own rmmod included.
+
+Without PVRSGX_TAKEOVER the module is byte-for-byte what it was.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drm/powervr_sgx/pvrsgx_of.c | 121 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 117 insertions(+), 4 deletions(-)
+
+diff --git a/drm/powervr_sgx/pvrsgx_of.c b/drm/powervr_sgx/pvrsgx_of.c
+index 0633ab0c..2351dc70 100644
+--- a/drm/powervr_sgx/pvrsgx_of.c
++++ b/drm/powervr_sgx/pvrsgx_of.c
+@@ -39,6 +39,16 @@
+ #include "pvrsgx_fw.h"
+ #include "pvrsgx_pm.h"
+ 
++#if IS_ENABLED(PVRSGX_TAKEOVER)
++#include <linux/interrupt.h>
++#include <linux/of_address.h>
++#include <linux/of_platform.h>
++/* The takeover build's platform driver (pvrsgx_of_takeover); its DRM driver keeps the name. */
++#define PVRSGX_OF_DRIVER_NAME	"powervr_sgx_t"
++#else
++#define PVRSGX_OF_DRIVER_NAME	PVRSGX_DRIVER_NAME
++#endif
++
+ /*
+  * Bring-up (SGX530, default off): start the kernel data heap here instead of
+  * the layout's, inside its range, to see whether an address the 3D reads
+@@ -581,11 +591,28 @@ static int pvrsgx_of_probe_mt5398(struct platform_device *pdev,
+ 	u32 id, rev, reset, cores;
+ 	int err, irq;
+ 
++#if IS_ENABLED(PVRSGX_TAKEOVER)
++	struct resource rbuf, cbuf;
++
++	/* The node's addresses, not requested: the wedged instance holds the request. */
++	err = of_address_to_resource(dev->of_node, 0, &rbuf);
++	if (err)
++		return err;
++	res = &rbuf;
++	regs = devm_ioremap(dev, res->start, resource_size(res));
++	if (!regs)
++		return -ENOMEM;
++	err = of_property_match_string(dev->of_node, "reg-names", "ckgen");
++	cres = err >= 0 && !of_address_to_resource(dev->of_node, err, &cbuf) ? &cbuf : NULL;
++	/* The wedged instance's microkernel may still run: idle, then held, as at an unload. */
++	mt5398_hold(dev, regs);
++#else
+ 	regs = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+ 	if (IS_ERR(regs))
+ 		return PTR_ERR(regs);
+ 	/* Not requested: other drivers map CKGEN whole (mt5398-vplane). */
+ 	cres = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ckgen");
++#endif
+ 	if (!cres || resource_size(cres) < MT5398_CKGEN_SIZE)
+ 		return dev_err_probe(dev, -ENODEV, "no CKGEN words in the GPU node\n");
+ 	ckgen = devm_ioremap(dev, cres->start, MT5398_CKGEN_SIZE);
+@@ -720,7 +747,9 @@ static const struct pvrsgx_of_soc pvrsgx_of_emu_sgx544 = {
+ 
+ static int pvrsgx_of_probe(struct platform_device *pdev)
+ {
+-	const struct pvrsgx_of_soc *soc = device_get_match_data(&pdev->dev);
++	/* The takeover device matches by name (driver_override): it is the MT5398's. */
++	const struct pvrsgx_of_soc *soc = IS_ENABLED(PVRSGX_TAKEOVER) ? &pvrsgx_of_mt5398 :
++					  device_get_match_data(&pdev->dev);
+ 	const char *param;
+ 
+ 	/* A gated core is left alone: no clock, reset or register is touched. */
+@@ -781,25 +810,109 @@ static const struct of_device_id pvrsgx_of_ids[] = {
+ #endif
+ 	{ }
+ };
++#if !IS_ENABLED(PVRSGX_TAKEOVER)
+ MODULE_DEVICE_TABLE(of, pvrsgx_of_ids);
++#endif
+ 
+ static struct platform_driver pvrsgx_of_driver = {
+ 	.probe = pvrsgx_of_probe,
+ 	.remove = pvrsgx_of_remove,
+ 	.shutdown = pvrsgx_of_shutdown,
+ 	.driver = {
+-		.name = PVRSGX_DRIVER_NAME,
+-		.of_match_table = pvrsgx_of_ids,
++		.name = PVRSGX_OF_DRIVER_NAME,
++		/* The takeover build binds only its own device, by name. */
++		.of_match_table = IS_ENABLED(PVRSGX_TAKEOVER) ? NULL : pvrsgx_of_ids,
+ 		.pm = pm_ptr(&pvrsgx_pm_ops),
+ 	},
+ };
+ 
++#if IS_ENABLED(PVRSGX_TAKEOVER)
++/*
++ * powervr_sgx_t.ko, the takeover build (build-sgx-open.sh kmod-takeover): this
++ * driver under another module and platform driver name, for a boot on which
++ * powervr_sgx wedged on the MT5398. A kernel thread that oopsed in it died
++ * holding its locks and its work item, so it can't unload until a reboot, and
++ * a reboot is out on a TV whose Wi-Fi doesn't come back from one.
++ *
++ * The GPU node's own device stays bound to the wedged instance. This one makes
++ * a second device on the same node, which only this driver binds
++ * (driver_override); its probe maps the registers without requesting them.
++ * First it frees the wedged instance's interrupt handler: on the shared line
++ * that handler still finds the GPU powered, and would clear this instance's
++ * events. The wedged instance keeps its memory and its stuck threads, and its
++ * device nodes, until the next boot (sgxopen.sh takeover takes them out of
++ * /dev/dri, so Mesa's search by the DRM driver's name finds this one).
++ *
++ * Load it once, and don't unload it: the dead thread died inside a
++ * drm_dev_enter() section, and drm_unplug_srcu is DRM's, not the device's, so
++ * every later drm_dev_unplug() (this module's unload included) waits for it
++ * until the next boot.
++ */
++static struct platform_device *takeover_pdev;
++
++static int pvrsgx_of_takeover(void)
++{
++	struct platform_device *old, *pdev;
++	struct device_node *np;
++	int err;
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mt5398-sgx");
++	if (!np)
++		return -ENODEV;
++	old = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!old)
++		return -ENODEV;
++	if (old->dev.driver && !strcmp(old->dev.driver->name, PVRSGX_DRIVER_NAME)) {
++		/* powervr_sgx's dev_id is its device, its drvdata (irq_setup, the probe) */
++		void *wedged = platform_get_drvdata(old);
++		int irq = platform_get_irq_optional(old, 0);
++
++		/* not again at a reload: by then the line has no handler left */
++		if (wedged && irq > 0 && irq_has_action(irq)) {
++			pr_info(PVRSGX_OF_DRIVER_NAME ": freeing %s's interrupt %d handler: this driver takes the GPU over\n",
++				dev_name(&old->dev), irq);
++			free_irq(irq, wedged);
++		}
++	}
++	pdev = platform_device_alloc(PVRSGX_OF_DRIVER_NAME, PLATFORM_DEVID_NONE);
++	if (!pdev) {
++		put_device(&old->dev);
++		return -ENOMEM;
++	}
++	platform_device_set_of_node_from_dev(pdev, &old->dev);
++	put_device(&old->dev);
++	err = device_set_driver_override(&pdev->dev, PVRSGX_OF_DRIVER_NAME);
++	if (!err)
++		err = platform_device_add(pdev);
++	if (err) {
++		platform_device_put(pdev);
++		return err;
++	}
++	takeover_pdev = pdev;
++	return 0;
++}
++#endif
++
+ int pvrsgx_of_register(void)
+ {
+-	return platform_driver_register(&pvrsgx_of_driver);
++	int err = platform_driver_register(&pvrsgx_of_driver);
++
++#if IS_ENABLED(PVRSGX_TAKEOVER)
++	if (!err) {
++		err = pvrsgx_of_takeover();
++		if (err)
++			platform_driver_unregister(&pvrsgx_of_driver);
++	}
++#endif
++	return err;
+ }
+ 
+ void pvrsgx_of_unregister(void)
+ {
++#if IS_ENABLED(PVRSGX_TAKEOVER)
++	platform_device_unregister(takeover_pdev);
++	takeover_pdev = NULL;
++#endif
+ 	platform_driver_unregister(&pvrsgx_of_driver);
+ }
+-- 
+2.47.3
+

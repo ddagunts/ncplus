@@ -1,0 +1,24 @@
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -294,6 +294,20 @@
+ 	tristate
+ 	depends on DRM
+ 
++config DRM_MT5398_GPU_HELPERS
++	tristate "DRM helpers for the open SGX544 driver (MT5398)"
++	depends on DRM && MMU
++	select DRM_EXEC
++	select DRM_GEM_SHMEM_HELPER
++	select DRM_GPUVM
++	select DRM_SCHED
++	help
++	  Builds the DRM helpers that powervr_sgx, the open PowerVR SGX
++	  driver built out of tree for the MT5398's SGX544
++	  (third_party/build-sgx-open.sh), links against: the job
++	  scheduler, GPU VM and execution contexts, and shmem GEM objects.
++	  Nothing in the kernel uses them otherwise. Say M.
++
+ # Separate option as not all DRM drivers use it
+ config DRM_PANEL_BACKLIGHT_QUIRKS
+ 	tristate

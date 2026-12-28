@@ -238,9 +238,16 @@ The register-level detail is in [FINDINGS.md](FINDINGS.md) and [docs/sgx544.md](
 ## GPU
 
 OpenGL ES 2 programs run on the SGX544, render straight into the display's buffers and flip them on the panel
-without tearing. No open driver supports this core, so this uses IMG's: TI's release of the DDK 1.9 kernel
-module (MIT/GPL-2.0), changed to match LG's build and ported to 7.4. The OpenGL ES libraries are the TV's
-own: `fire.sh` copies them to the stick, and they are never shipped here.
+without tearing. This uses IMG's driver: TI's release of the DDK 1.9 kernel module (MIT/GPL-2.0), changed
+to match LG's build and ported to 7.4. The OpenGL ES libraries are the TV's own: `fire.sh` copies them to the
+stick, and they are never shipped here. An open driver, [powervr_sgx](https://github.com/The1TrueJoe/powervr_sgx)
+with Mesa, is on trial beside it (`third_party/build-sgx-open.sh`; `gpu_driver open` in rc.local runs Kodi
+on it): [docs/sgx544.md](docs/sgx544.md#the-open-driver-on-trial).
+
+![Kodi's home screen at 1920x1080, drawn on the SGX544 by the open driver (powervr_sgx and Mesa)](docs/media/kodi-open-gpu.png)
+
+Kodi on the open driver, from Kodi's own screenshot: its menus run at about 15 fps there, with Mesa's fence
+sync letting the CPU and GPU overlap, against the DDK's 31.
 
 | | |
 |---|---|
@@ -289,6 +296,7 @@ src/mainline/gst/build-v4l2codecs.sh          # GStreamer's hardware decoder plu
 TMPDIR=/var/tmp third_party/build-debian.sh   # Debian 13 root image
 TMPDIR=/var/tmp third_party/build-kodi.sh     # Kodi's armel root image
 third_party/build-sgx.sh                      # GPU module, tests, libgbm
+third_party/build-sgx-open.sh                 # optional: the open GPU driver, on trial (in podman: its header)
 make -C src                                   # tools for LG's system
 build/package-debian.sh                       # -> dist/netcast-debian.zip
 ```
@@ -306,6 +314,7 @@ a remote-control API with a Home Assistant integration, and more. See [docs/ncpl
 |---|---|
 | `src/mainline/` | the Debian system: kernel config, DTS, MT5398 drivers (`kernel/`) and patches, initramfs, Debian overlay, `fire.sh`, the example stick files (`stick/`) |
 | `src/mainline/sgx/` | the GPU driver: patches to TI's DDK 1.9, the MT5398 system layer, EGL window system, tests |
+| `src/mainline/sgx-open/` | the open GPU driver on trial: patches to powervr_sgx, its build image, `sgxopen.sh` |
 | `src/kmod/` | modules for LG's 3.0.13 kernel: `nckexec` (warm boot), `xpadone` |
 | `src/tools/` | tools for LG's system: `ncpreflight`, [`ncdebug`](#why-ncdebug-is-included), `ncrate`, `nckey`, `ncapi`, `ncnetkeep`, and reverse-engineering helpers |
 | `src/libnc/`, `src/apps/`, `src/qml/`, `package/` | ncplus: the native runtime and apps for LG's system |

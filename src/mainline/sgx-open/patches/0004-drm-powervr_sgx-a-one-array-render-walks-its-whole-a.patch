@@ -1,0 +1,79 @@
+From 1870d39b272f9c6ed807f571e8cd7da83ea08eed Mon Sep 17 00:00:00 2001
+From: Dmitry Dagunts <ddagunts@gmail.com>
+Date: Sun, 27 Dec 2026 23:09:27 -0500
+Subject: [PATCH 4/7] drm/powervr_sgx: a one-array render walks its whole array
+ on an MP part
+
+Unbanked 0x051c is the master's 0x451c, which the per-core form sets to
+the stride between the cores' region arrays. It is the walk's extent:
+the 3D reads that many bytes of a core's array and stops there, whatever
+the array's end mark says. The one-array form wrote 0xcc, 17 entries of
+12 bytes: macrotile 0 and the first tile of macrotile 1.
+
+On the MT5398's SGX544MP1 (one core, so always one array), every target
+past 128 x 128 drew macrotile 0 and one tile at (0,128), then the 3D
+stopped with no end of render and the job timed out: the A31's
+one-array stall at 256 (sgx544-a31.md, round 26), on a part with no
+second core to blame. Trying 0x451c on the TV: 0, no walk; 0x0c, one
+tile; 0x30, four; 0x200, 42 entries; 0x300 (the 64-entry array), 0x310
+and 0x1000, the whole render.
+
+An MP part's one-array render now gives the array's size, rounded up to
+the per-core alignment; a non-MP part keeps 0xcc. On the TV the GLES2
+test then passes from 32 x 32 to 1024 x 1024 (the 4 x 4 grid included),
+with the TA/3D overlap off and on, and Kodi's GUI draws at 1920 x 1080.
+
+The hang log gains a line with the 3D's walk registers and the tiling.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drm/powervr_sgx/pvrsgx_ta.c       |  6 ++++++
+ drm/powervr_sgx/pvrsgx_transfer.c | 15 ++++++++++++++-
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/drm/powervr_sgx/pvrsgx_ta.c b/drm/powervr_sgx/pvrsgx_ta.c
+index cb146683..ce2724d7 100644
+--- a/drm/powervr_sgx/pvrsgx_ta.c
++++ b/drm/powervr_sgx/pvrsgx_ta.c
+@@ -2687,6 +2687,12 @@ void pvrsgx_ta_hang_log(struct pvrsgx_device *sdev)
+ 		n += scnprintf(line + n, sizeof(line) - n, " %04x=%08x", regs[i],
+ 			       sgx_rd(sdev, regs[i]));
+ 	drm_err(&sdev->base, "hang: regs%s\n", line);
++	/* The 3D's walk: core 0's array and per-frame buffer, the master's walk and extent, the tiling. */
++	drm_err(&sdev->base,
++		"hang: 3d 0408=%08x 050c=%08x 0510=%08x 051c=%08x 0208=%08x 020c=%08x 0210=%08x 0214=%08x\n",
++		sgx_rd(sdev, 0x0408), sgx_rd_core(sdev, 0, 0x050c), sgx_rd(sdev, 0x0510),
++		sgx_rd(sdev, 0x051c), sgx_rd(sdev, 0x0208), sgx_rd(sdev, 0x020c),
++		sgx_rd(sdev, 0x0210), sgx_rd(sdev, 0x0214));
+ 	drm_err(&sdev->base,
+ 		"hang: microkernel 3D context 0x%08x waits 0x%x, pages-freed events %u (%u after the end), end found 0x%08x\n",
+ 		ukctl_word(sdev, UKCTL_XFER_WORD), ukctl_word(sdev, UKCTL_XR_WAIT_WORD),
+diff --git a/drm/powervr_sgx/pvrsgx_transfer.c b/drm/powervr_sgx/pvrsgx_transfer.c
+index d7141857..5c65b3a4 100644
+--- a/drm/powervr_sgx/pvrsgx_transfer.c
++++ b/drm/powervr_sgx/pvrsgx_transfer.c
+@@ -1032,7 +1032,20 @@ void pvrsgx_transfer_sgx544_setup(struct pvrsgx_job *job)
+ 		sgx_wr(sdev, SGX544_CR_RGN_WALK, sdev->family->mp ?
+ 		       kobj_va(job->ctx->transfer->empty_rgn) : rgn);
+ 	}
+-	sgx_wr(sdev, SGX544_XFER_WALK_CTL, SGX544_XFER_WALK_ON_VAL);
++	/*
++	 * Unbanked 0x051c is the master's 0x451c: the bytes of a core's array
++	 * the 3D walks, which the per-core form below sets as the arrays'
++	 * stride. A one-array render on an MP part gives its array's size: the
++	 * walk ends at that many bytes whatever the array's end mark says, and
++	 * 0xcc (17 entries) drew macrotile 0 and one tile past it, then stopped
++	 * (MT5398 SGX544MP1, 2026-12-27; the A31's one-array stall at 256 too).
++	 */
++	sgx_wr(sdev, SGX544_XFER_WALK_CTL, sdev->family->mp ?
++	       round_up(tiling.entries * PVRSGX_SGX544_REGION_ENTRY_BYTES,
++			PVRSGX_SGX544_REGION_CORE_ALIGN) : SGX544_XFER_WALK_ON_VAL);
++	drm_dbg(&sdev->base, "3d: %u core array(s) at 0x%08x, %u entries, walk 0x%x, per-frame buffer 0x%08x\n",
++		job->transfer.scene.ncores, rgn, tiling.entries, sgx_rd(sdev, SGX544_XFER_WALK_CTL),
++		sgx544_frame_3d(job));
+ 	if (sgx544_frame_3d(job)) {
+ 		const struct pvrsgx_sgx544_ta_scene *sc = &job->transfer.scene;
+ 
+-- 
+2.47.3
+

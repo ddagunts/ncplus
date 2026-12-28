@@ -36,3 +36,13 @@ media_key() {
 	*) echo "media_key: no action \"$2\"" >&2; return 1 ;;
 	esac
 }
+
+# gpu_driver ddk|open: the GPU stack Kodi is drawn with. ddk, the default: pvrsrvkm and LG's
+#   libraries (<stick>/netcast/mainline/pvr/). open, on trial: powervr_sgx, its open microkernel
+#   and Mesa (<stick>/netcast/mainline/sgx-open/, third_party/build-sgx-open.sh). One a boot.
+gpu_driver() {
+	case "$1" in
+	ddk|open) printf 'gpu\t%s\n' "$1" >> "$NCPLUS_MEDIA_CONF" ;;
+	*) echo "gpu_driver: ddk or open, not \"$1\"" >&2; return 1 ;;
+	esac
+}

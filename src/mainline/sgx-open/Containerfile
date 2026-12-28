@@ -1,0 +1,16 @@
+# The build image for third_party/build-sgx-open.sh: the kernel build image (netcast-kbuild,
+# Debian 13) plus what the open GPU stack needs: meson, ninja and Python's mako and yaml for
+# Mesa and the microkernel's assembler, and an armel cross compiler for Mesa (Kodi's root,
+# kodi.img, is armel).
+#
+#   podman build -t localhost/netcast-sgxopen -f src/mainline/sgx-open/Containerfile .
+FROM localhost/netcast-kbuild
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+	meson ninja-build python3-mako python3-yaml python3-packaging \
+	gcc-arm-linux-gnueabi g++-arm-linux-gnueabi libc6-dev-armel-cross \
+	>/dev/null && rm -rf /var/lib/apt/lists/*
+# Mesa's armel dependencies, Debian's own (the same trixie packages Kodi's root has)
+RUN dpkg --add-architecture armel && apt-get update -qq && \
+	apt-get install -y -qq --no-install-recommends \
+	libdrm-dev:armel libexpat1-dev:armel zlib1g-dev:armel >/dev/null && \
+	rm -rf /var/lib/apt/lists/*

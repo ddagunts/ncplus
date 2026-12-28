@@ -1,0 +1,59 @@
+From 84e6795b8ddfefccc7fbf8234ccc99c0d1c1a5cb Mon Sep 17 00:00:00 2001
+From: Dmitry Dagunts <ddagunts@gmail.com>
+Date: Sun, 27 Dec 2026 23:30:08 -0500
+Subject: [PATCH 6/7] gallium/sgx: a samplerExternalOES read is a 2D read
+
+GL_OES_EGL_image_external's sampler reaches the driver as
+GLSL_SAMPLER_DIM_EXTERNAL, which no sampling path takes: the USSE2
+compiler failed Kodi's GLES video shader (texture2D of a
+samplerExternalOES at a varying) with "only texture2D(sampler2D,
+varying) and textureCube(samplerCube, varying) are sampled ... dim 6",
+and drew it as nothing.
+
+An EGL image the driver imports is one RGBA plane (st lowers a YUV one
+to its planes' 2D reads first), so the read becomes a 2D read as the
+shader comes in, before anything looks at a sample. On the TV Kodi's
+shaders then all compile.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ mesa/src/gallium/drivers/sgx/sgx_program.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/mesa/src/gallium/drivers/sgx/sgx_program.c b/mesa/src/gallium/drivers/sgx/sgx_program.c
+index af23cf1b..29ab24cf 100644
+--- a/mesa/src/gallium/drivers/sgx/sgx_program.c
++++ b/mesa/src/gallium/drivers/sgx/sgx_program.c
+@@ -383,6 +383,18 @@ lower_txs_int(nir_builder *b, nir_tex_instr *tex)
+    return true;
+ }
+ 
++/* A samplerExternalOES read (GL_OES_EGL_image_external) is a 2D one: an EGL image this driver
++ * imports is one plane of RGBA (st lowers a YUV one to its planes' 2D reads first), and every
++ * path below samples only 2D, cube and 3D targets.  Kodi's GLES video shaders read so. */
++static bool
++lower_tex_external(nir_builder *b, nir_tex_instr *tex, void *data)
++{
++   if (tex->sampler_dim != GLSL_SAMPLER_DIM_EXTERNAL)
++      return false;
++   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
++   return true;
++}
++
+ /* A multisample texture's samples are a 2D texture (array) twice as wide and
+  * high, sample s of texel (x, y) at (2x + (s & 1), 2y + (s >> 1))
+  * (sgx_resource.ms; the view is of that texture, rt8_view): texelFetch of
+@@ -9418,7 +9430,9 @@ sgx_create_shader_state(struct pipe_context *pctx,
+    else
+       nir = tgsi_to_nir(cso->tokens, pctx->screen, false);
+    so->nir = nir;
+-   /* multisample textures' samples, before anything looks at a sample */
++   /* external and multisample textures' samples, before anything looks at a sample */
++   NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_external,
++            nir_metadata_all, NULL);
+    NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_ms,
+             nir_metadata_control_flow, NULL);
+    nir_foreach_shader_out_variable (var, nir)
+-- 
+2.47.3
+

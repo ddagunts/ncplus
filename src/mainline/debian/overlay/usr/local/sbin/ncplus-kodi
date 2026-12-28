@@ -12,16 +12,22 @@
 #   - our libgbm.so.1 (src/mainline/sgx/gbm/netcast_gbm.c) and WSEGL (netcast_wsegl.c), both
 #     in the stick's pvr/: Kodi's gbm_surface is a netcast_window, rendered into by the GPU,
 #     flipped onto the panel by Kodi itself.
+# With rc.local's "gpu_driver open" (on trial; /run/ncplus-media.conf's gpu line) it runs on the
+# open stack instead: powervr_sgx and its microkernel, loaded by sgx-open/sgxopen.sh, and
+# Mesa's EGL, GLES and GBM (sgx-open/armel, third_party/build-sgx-open.sh), drawing into the
+# panel's own buffers (mt5398-osd's, through kmsro). One stack a boot.
 # Video files go to kodi-video.py (started here, outside the root, as the desktop user), which
 # plays them on the hardware decoder and the video plane; Kodi plays music itself.
 # Sound: Kodi's PulseAudio output, to pipewire-pulse.
 # Kodi needs DRM master, which Xorg holds while its VT (7) is in front: switching to vt8
 # makes Xorg drop it, and back to vt7 gives the desktop back.
 # Env: KODI_IMG (the image), KODI_ROOT (a root directory instead, for trying one out),
-# KODI_USER (tv), NETCAST_GBM_DEBUG / NETCAST_WSEGL_DEBUG (=1: the shims' logs).
+# KODI_USER (tv), NETCAST_GBM_DEBUG / NETCAST_WSEGL_DEBUG (=1: the shims' logs), NCPLUS_GPU
+# (ddk or open: in place of rc.local's choice).
 set -eu
 STICK=/mnt/stick
 P=$STICK/netcast/mainline/pvr
+O=$STICK/netcast/mainline/sgx-open
 IMG=${KODI_IMG:-$STICK/netcast/mainline/kodi.img}
 R=/run/ncplus-kodi		# our run directory, which Kodi's root shares through /run
 ROOT=${KODI_ROOT:-/var/lib/ncplus-kodi}	# not under a directory bound into it
@@ -34,14 +40,28 @@ say() { echo "ncplus-kodi: $*" >&2; }
 if [ -z "${KODI_ROOT:-}" ]; then
 	[ -f "$IMG" ] || { say "no $IMG"; exit 1; }
 fi
-[ -f "$P/libgbm.so.1" ] || { say "no $P/libgbm.so.1"; exit 1; }
+GPU_DRIVER=${NCPLUS_GPU:-$(awk -F'\t' '$1 == "gpu" { v = $2 } END { print v }' /run/ncplus-media.conf 2>/dev/null)}
+case $GPU_DRIVER in open) ;; *) GPU_DRIVER=ddk ;; esac
+if [ $GPU_DRIVER = ddk ]; then
+	[ -f "$P/libgbm.so.1" ] || { say "no $P/libgbm.so.1"; exit 1; }
+else
+	[ -f "$O/sgxopen.sh" ] || { say "no $O/sgxopen.sh"; exit 1; }
+fi
 pgrep -x kodi.bin >/dev/null && { say "Kodi is already running"; exit 1; }
 
-# the GPU: driver, microkernel, LG's libraries in /run/pvr
-[ -c /dev/pvrsrvkm ] || sh "$P/pvrtest.sh" >/dev/null
-[ -c /dev/pvrsrvkm ] || { say "the GPU didn't start: $P/pvrtest.log"; exit 1; }
-chgrp video /dev/pvrsrvkm && chmod 660 /dev/pvrsrvkm	# the module makes it root's only
-cp "$P/libpvrEWS_NullWSEGL.so" "$L/"		# our WSEGL (the visual IDs Kodi picks a config by)
+# the GPU: driver, microkernel, and the libraries Kodi draws with
+if [ $GPU_DRIVER = ddk ]; then
+	grep -q '^powervr_sgx ' /proc/modules && { say "the open GPU driver is loaded: one a boot"; exit 1; }
+	# LG's libraries in /run/pvr
+	[ -c /dev/pvrsrvkm ] || sh "$P/pvrtest.sh" >/dev/null
+	[ -c /dev/pvrsrvkm ] || { say "the GPU didn't start: $P/pvrtest.log"; exit 1; }
+	chgrp video /dev/pvrsrvkm && chmod 660 /dev/pvrsrvkm	# the module makes it root's only
+	cp "$P/libpvrEWS_NullWSEGL.so" "$L/"		# our WSEGL (the visual IDs Kodi picks a config by)
+else
+	# Mesa in /run/sgx-open/armel
+	sh "$O/sgxopen.sh" load || { say "the open GPU driver didn't start: $O/sgxopen.log"; exit 1; }
+	say "open GPU driver (powervr_sgx, Mesa)"
+fi
 
 uid=$(id -u "$U") gid=$(id -g "$U") groups=$(id -G "$U" | tr ' ' ,)
 home=$(getent passwd "$U" | cut -d: -f6)
@@ -68,11 +88,17 @@ trap 'exit 1' INT TERM HUP
 
 [ -n "${KODI_ROOT:-}" ] || mountpoint -q "$ROOT" || mount -o ro,loop "$IMG" "$ROOT"
 [ -x "$ROOT/usr/lib/arm-linux-gnueabi/kodi/kodi.bin" ] || { say "no armel Kodi in $ROOT"; exit 1; }
-rm -f "$R/gpu"/*
-cp "$P/libgbm.so.1" "$R/gpu/"
-ln -s /run/pvr/libEGL.so.1.4 "$R/gpu/libEGL.so.1"
-ln -s /run/pvr/libGLESv2.so.2.0 "$R/gpu/libGLESv2.so.2"
-mount --bind "$R/gpu" "$ROOT/$GPU"
+if [ $GPU_DRIVER = ddk ]; then
+	rm -f "$R/gpu"/*
+	cp "$P/libgbm.so.1" "$R/gpu/"
+	ln -s /run/pvr/libEGL.so.1.4 "$R/gpu/libEGL.so.1"
+	ln -s /run/pvr/libGLESv2.so.2.0 "$R/gpu/libGLESv2.so.2"
+	mount --bind "$R/gpu" "$ROOT/$GPU"
+	GPU_ENV="LD_LIBRARY_PATH=/$GPU:/run/pvr"
+else
+	mount --bind /run/sgx-open/armel "$ROOT/$GPU"	# Mesa's libraries, built for this path
+	GPU_ENV="LD_LIBRARY_PATH=/$GPU GBM_BACKENDS_PATH=/$GPU/gbm"
+fi
 # the root's /etc/localtime links here: the TV's zone (Kodi wants its name, from the path)
 tz=$(readlink -f /etc/localtime)
 case $tz in */zoneinfo/*) ;; *) tz=/usr/share/zoneinfo/Etc/UTC ;; esac
@@ -107,7 +133,7 @@ player=$!
 
 vt $VT
 rc=0
-env -i $ENV LD_LIBRARY_PATH=/$GPU:/run/pvr \
+env -i $ENV $GPU_ENV \
 	${NETCAST_GBM_DEBUG:+NETCAST_GBM_DEBUG=1} ${NETCAST_WSEGL_DEBUG:+NETCAST_WSEGL_DEBUG=1} \
 	chroot "$ROOT" setpriv --reuid="$uid" --regid="$gid" --groups="$groups" \
 	/usr/lib/arm-linux-gnueabi/kodi/kodi.bin --windowing=gbm --audio-backend=pulseaudio "$@" \

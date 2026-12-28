@@ -18,6 +18,7 @@ rc.local can call (/usr/local/lib/ncplus/rclocal-helpers.sh). One tab-separated 
     autostart  on|off
     folder     <name>  <path>                          (none: /mnt/share and /mnt)
     key        red|green|yellow|blue|guide|tv|favourites  <action>   (ACTIONS below; tv: Live TV)
+    gpu        ddk|open                                  (Kodi's GPU stack; ddk by default)
 The screen timer's and the visualizer's settings are kept in ~/.config/ncplus/media-state.
 
 Playback is GStreamer's playbin, as in Parole: H.264 is decoded by mt5398-vdec and shown full
@@ -30,8 +31,10 @@ Live TV: the channels ncplus-tvscan (tvscan.py) found, played by playbin as dvb:
 Kodi: the top menu's Kodi entry starts it (ncplus-kodi, through sudo: Debian's armel Kodi
 in its own root, kodi.img on the stick, drawn by the SGX544 on vt8; video files go to
 kodi-video.py, the hardware decoder and the video plane) and hides us; when it ends (its power
-menu's Exit) we come back. The entry shows when the stick has kodi.img and the GPU's files
-(pvr/libgbm.so.1, and pvr/lib from fire.sh). Kodi has the remote meanwhile, Home included.
+menu's Exit) we come back. The entry shows when the stick has kodi.img and the GPU's files:
+with the DDK 1.9 stack, the default, pvr/libgbm.so.1 and pvr/lib (fire.sh); with the open one
+(rc.local's "gpu_driver open", on trial), sgx-open/ (powervr_sgx and Mesa). Kodi has the
+remote meanwhile, Home included.
 
 HDMI n: mt5398-vplane shows the input on the video plane itself (its sysfs "hdmi", writable by
 group video through a udev rule), the desktop off; Back leaves. No sound from HDMI yet.
@@ -100,8 +103,13 @@ ART_KEEP = 400			# pictures kept there, the most recently used
 LISTINGS_KEPT = 32		# folders whose listing is kept, so Back shows the folder at once
 TERMINAL = ['xfce4-terminal', '--maximize', '--font=DejaVu Sans Mono 16']	# read from the sofa
 KODI = ['sudo', '-n', '/usr/local/sbin/ncplus-kodi']
-KODI_NEEDS = ['/mnt/stick/netcast/mainline/kodi.img', '/mnt/stick/netcast/mainline/pvr/libgbm.so.1',
-	      '/mnt/stick/netcast/mainline/pvr/lib/libsrv_um.so']	# LG's GPU libraries (fire.sh)
+KODI_NEEDS = {	# by GPU stack (rc.local's gpu_driver)
+	'ddk': ['/mnt/stick/netcast/mainline/kodi.img', '/mnt/stick/netcast/mainline/pvr/libgbm.so.1',
+		'/mnt/stick/netcast/mainline/pvr/lib/libsrv_um.so'],	# LG's GPU libraries (fire.sh)
+	'open': ['/mnt/stick/netcast/mainline/kodi.img', '/mnt/stick/netcast/mainline/sgx-open/sgxopen.sh',
+		 '/mnt/stick/netcast/mainline/sgx-open/powervr_sgx.ko',
+		 '/mnt/stick/netcast/mainline/sgx-open/armel/libgbm.so.1'],
+}
 VOLUME_STEP = 5			# % a volume key moves, as the panel's volume plugin does
 ART = 440			# album art, pixels square
 IMAGE_EXT = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'}
@@ -933,7 +941,7 @@ def fmt_time(ns):
 
 def load_conf():
 	"""The settings rc.local wrote, with the defaults for what it didn't say."""
-	c = {'autostart': True, 'folders': [], 'keys': dict(DEFAULT_KEYS)}
+	c = {'autostart': True, 'folders': [], 'keys': dict(DEFAULT_KEYS), 'gpu': 'ddk'}
 	try:
 		with open(CONF, encoding='utf-8', errors='replace') as f:
 			lines = f.read().splitlines()
@@ -949,6 +957,11 @@ def load_conf():
 			key, action = f[1].strip().lower(), f[2].strip().lower()
 			if key in BINDABLE and action in ACTIONS:
 				c['keys'][key] = action
+			else:
+				log('ignored setting:', ln)
+		elif f[0] == 'gpu' and len(f) > 1:
+			if f[1].strip() in KODI_NEEDS:
+				c['gpu'] = f[1].strip()
 			else:
 				log('ignored setting:', ln)
 	if not c['folders']:
@@ -2263,8 +2276,9 @@ class MediaCenter(Gtk.Application):
 		for name, path in self.conf['folders']:
 			rows.append(row_box('▸', name, path))
 			self.home_items.append(('folder', (name, path)))
-		if all(os.path.exists(f) for f in KODI_NEEDS + KODI[2:]):
-			rows.append(row_box('◆', 'Kodi', 'its power menu\'s Exit comes back here'))
+		if all(os.path.exists(f) for f in KODI_NEEDS[self.conf['gpu']] + KODI[2:]):
+			rows.append(row_box('◆', 'Kodi', 'its power menu\'s Exit comes back here' +
+					    ('  ·  open GPU driver, on trial' if self.conf['gpu'] == 'open' else '')))
 			self.home_items.append(('kodi', None))
 		if shutil.which(TERMINAL[0]):
 			rows.append(row_box('⌨', 'Terminal', 'for a keyboard  ·  Home comes back here'))

@@ -54,6 +54,9 @@ bt_connected() {
 #media_folder Music "/mnt/share/My Music"
 #media_folder Movies /mnt/share/Movies
 #media_key yellow playpause
+#   gpu_driver open: Kodi drawn by the open GPU driver (powervr_sgx and Mesa, in
+#     netcast/mainline/sgx-open), on trial. LG's driver (gpu_driver ddk) stays the default.
+#gpu_driver open
 
 
 # ---- Time zone ----------------------------------------------------------------------------

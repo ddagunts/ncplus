@@ -1,0 +1,54 @@
+From eef8ab678ea9b746844a761508ec6d4c4eb7a734 Mon Sep 17 00:00:00 2001
+From: Dmitry Dagunts <ddagunts@gmail.com>
+Date: Sun, 27 Dec 2026 19:49:50 -0500
+Subject: [PATCH 2/7] ukernel: UK_CORES=1 for an SGX544 with one core
+
+The 3D's end-of-render ISP poll ORs core 0's and core 1's
+CLKGATESTATUS. On a part with one core (the MediaTek MT5398's
+SGX544MP1) nothing answers at core 1's bank, so UK_CORES=1 reads core
+0's twice. The default (2) is unchanged and still matches the golden.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ukernel/build.py                | 2 +-
+ ukernel/cores/sgx544/core.usasm | 9 ++++++++-
+ 2 files changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/ukernel/build.py b/ukernel/build.py
+index a661791c..176fa653 100644
+--- a/ukernel/build.py
++++ b/ukernel/build.py
+@@ -46,7 +46,7 @@ FLAGS = {"UK_SENTINEL": "DEBUG_SENTINEL", "UK_XFER_BANK": "XFER_BANK_ALL",
+          "UK_WAITLOG": "WAIT_LOG", "UK_FRAMEPROF": "FRAMEPROF", "UK_OVERLAP": "OVERLAP",
+          "UK_HOST_TA_EVENTS": "HOST_TA_EVENTS", "UK_HOST_EVENTS": "HOST_EVENTS",
+          "UK_XR_RELEASE_BY_HOST": "XR_RELEASE_BY_HOST"}
+-NUMBERS = {"UK_TIMERDIV": "TIMER_DIV", "UK_NO_IDLE_AP": "NO_IDLE_AP",
++NUMBERS = {"UK_TIMERDIV": "TIMER_DIV", "UK_NO_IDLE_AP": "NO_IDLE_AP", "UK_CORES": "CORES",
+            "UK530_KICKVAL": "UK530_KICKVAL"}
+ UK530_VARS = ("noreset", "nofl", "nodpmload", "noinv", "otpm1", "kick2")
+ # the manifest's patch names, as srvinit and the tests know them
+diff --git a/ukernel/cores/sgx544/core.usasm b/ukernel/cores/sgx544/core.usasm
+index a28bc806..1ea639d5 100644
+--- a/ukernel/cores/sgx544/core.usasm
++++ b/ukernel/cores/sgx544/core.usasm
+@@ -177,9 +177,16 @@
+         DPM_COMMIT_RUN = 1
+         CR_ISP_ZLSCTL = 0x480            ; ISP_ZLSCTL: the host's
+ ; The end of a render on two cores: each core's CLKGATESTATUS, ORed, until b0 (the
+-; ISP) is clear on every core (O).
++; ISP) is clear on every core (O). CORES (UK_CORES) is the part's core count: an
++; MP part with one core (the MediaTek MT5398's) has no core 1 bank, and nothing
++; answers at 0xc008, so it reads core 0's twice.
++        .default CORES, 2
+         CR_CORE0_CLKGATESTATUS = 0x8008
++        .if CORES == 1
++        CR_CORE1_CLKGATESTATUS = 0x8008
++        .else
+         CR_CORE1_CLKGATESTATUS = 0xc008
++        .endif
+         ISP_IDLE_BOUND = 4096            ; polls before going on anyway, as pixel_done's
+ ; The master's event-program enable (the driver sets 0x0804300f at init). Its b0 lets
+ ; EVENT_STATUS b0 start the event program, so a commit that polls for b0 itself
+-- 
+2.47.3
+

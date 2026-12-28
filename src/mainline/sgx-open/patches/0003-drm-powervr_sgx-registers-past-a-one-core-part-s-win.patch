@@ -1,0 +1,115 @@
+From b96c8c7bc6d3aab67a7234ad8fc5b604de038c03 Mon Sep 17 00:00:00 2001
+From: Dmitry Dagunts <ddagunts@gmail.com>
+Date: Sun, 27 Dec 2026 20:09:54 -0500
+Subject: [PATCH 3/7] drm/powervr_sgx: registers past a one-core part's window
+ read as 0
+
+The logs read core 1's registers on every SGX544 (scene_handover's
+event-enable line, which drm_dbg evaluates even when it prints
+nothing, the 3D's per-core array line, the TA's status lines). On the
+MT5398's SGX544MP1 the window ends after core 0's bank, so the first
+frame's TA-to-3D hand-over faulted at regs + 0xca58.
+
+A part whose window is smaller than its family's sets regs_size;
+sgx_rd() past it reads 0 and sgx_wr() writes nothing, as for a core
+that isn't there, and the first such access is logged with its
+caller.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drm/powervr_sgx/pvrsgx_device.c | 13 +++++++++++++
+ drm/powervr_sgx/pvrsgx_device.h | 25 +++++++++++++++++++++++++
+ drm/powervr_sgx/pvrsgx_of.c     |  1 +
+ 3 files changed, 39 insertions(+)
+
+diff --git a/drm/powervr_sgx/pvrsgx_device.c b/drm/powervr_sgx/pvrsgx_device.c
+index e7f09fb0..160f0000 100644
+--- a/drm/powervr_sgx/pvrsgx_device.c
++++ b/drm/powervr_sgx/pvrsgx_device.c
+@@ -823,6 +823,19 @@ void pvrsgx_clock_read(struct pvrsgx_device *sdev)
+  * Which core this is (pvrsgx_core.c). Anything else is refused before the
+  * driver writes a register: its errata, clocks and microkernel are unknown.
+  */
++/*
++ * A register past the part's window: core 1's on a one-core MP part, which
++ * nothing answers for (an abort, or a fault past the mapping). The first is
++ * logged with where it came from; the rest are counted only.
++ */
++void pvrsgx_reg_absent(struct pvrsgx_device *sdev, u32 reg, bool write)
++{
++	if (!atomic_fetch_inc(&sdev->regs_absent))
++		drm_warn(&sdev->base, "%s register 0x%05x, past this part's 0x%x window: %s (%pS)\n",
++			 write ? "write to" : "read of", reg, sdev->regs_size,
++			 write ? "dropped" : "read as 0", __builtin_return_address(0));
++}
++
+ static int identify(struct pvrsgx_device *sdev)
+ {
+ 	const char *param;
+diff --git a/drm/powervr_sgx/pvrsgx_device.h b/drm/powervr_sgx/pvrsgx_device.h
+index 0a727b2a..5573d4fa 100644
+--- a/drm/powervr_sgx/pvrsgx_device.h
++++ b/drm/powervr_sgx/pvrsgx_device.h
+@@ -184,6 +184,16 @@ struct pvrsgx_device {
+ 
+ 	/** @regs: The core registers (BAR 0). */
+ 	void __iomem *regs;
++	/**
++	 * @regs_size: The size of @regs where it is smaller than the family's
++	 * window: an MP part with fewer cores than the family's widest, whose
++	 * window ends after its last core's bank. Past it, sgx_rd() reads 0
++	 * and sgx_wr() writes nothing, as for a core that isn't there (the
++	 * logs read core 1's registers on every part). 0: no limit.
++	 */
++	u32 regs_size;
++	/** @regs_absent: Accesses past @regs_size so far. */
++	atomic_t regs_absent;
+ 	/** @vdc: The display engine's registers when it carries the SGX's interrupt, or NULL. */
+ 	void __iomem *vdc;
+ 	/** @irq: Its interrupt. */
+@@ -630,8 +640,21 @@ static inline struct pvrsgx_file *to_pvrsgx_file(struct drm_file *file)
+ 	return file->driver_priv;
+ }
+ 
++void pvrsgx_reg_absent(struct pvrsgx_device *sdev, u32 reg, bool write);
++
++/* A register past the part's window (@regs_size): reported once, then ignored. */
++static inline bool sgx_reg_absent(struct pvrsgx_device *sdev, u32 reg, bool write)
++{
++	if (likely(!sdev->regs_size || reg < sdev->regs_size))
++		return false;
++	pvrsgx_reg_absent(sdev, reg, write);
++	return true;
++}
++
+ static inline u32 sgx_rd(struct pvrsgx_device *sdev, u32 reg)
+ {
++	if (sgx_reg_absent(sdev, reg, false))
++		return 0;
+ 	return ioread32(sdev->regs + reg);
+ }
+ 
+@@ -641,6 +664,8 @@ static inline void sgx_wr(struct pvrsgx_device *sdev, u32 reg, u32 val)
+ 	if (sdev->test_wr)
+ 		sdev->test_wr(sdev, reg, val);
+ #endif
++	if (sgx_reg_absent(sdev, reg, true))
++		return;
+ 	iowrite32(val, sdev->regs + reg);
+ }
+ 
+diff --git a/drm/powervr_sgx/pvrsgx_of.c b/drm/powervr_sgx/pvrsgx_of.c
+index 3217b5a7..0633ab0c 100644
+--- a/drm/powervr_sgx/pvrsgx_of.c
++++ b/drm/powervr_sgx/pvrsgx_of.c
+@@ -642,6 +642,7 @@ static int pvrsgx_of_probe_mt5398(struct platform_device *pdev,
+ 	sdev->part = &mt5398_part;
+ 	sdev->irq = irq;
+ 	sdev->regs = regs;
++	sdev->regs_size = resource_size(res);	/* the master's and core 0's banks */
+ 	sdev->soc.ckgen = ckgen;
+ 	sdev->soc.power_on = mt5398_power_on;
+ 	sdev->soc.power_off = mt5398_power_off;
+-- 
+2.47.3
+

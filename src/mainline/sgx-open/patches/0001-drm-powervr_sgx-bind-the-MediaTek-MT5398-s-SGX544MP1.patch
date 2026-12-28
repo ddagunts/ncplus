@@ -1,0 +1,466 @@
+From bdd61d636b49f4ee670ce409da78c8807026dfef Mon Sep 17 00:00:00 2001
+From: Dmitry Dagunts <ddagunts@gmail.com>
+Date: Sun, 27 Dec 2026 19:49:50 -0500
+Subject: [PATCH 1/7] drm/powervr_sgx: bind the MediaTek MT5398's SGX544MP1
+
+The MT5398 (LG NetCast 4 and 4.5 TVs) has an SGX544MP with one core,
+revision 1.1.5 like the A31's two, at 324 MHz:
+
+- Its register window ends after core 0's bank (0xc000): MASTER_CORE
+  is written with the core count less one, from MASTER_CORE_ID, where
+  the A31 path wrote 1, and the register dump stays inside the banks
+  the part has.
+- Its CORE_ID reads 0x01191101 (one core): a part can name the ID it
+  reads, which maps to the family's entry.
+- Nothing provides its clocks and reset: the SoC glue gets power hooks,
+  and the MT5398's are LG's: two CKGEN words, then the master steps of
+  its SGXReset, and the reset held again once core 0 is idle. LG's
+  DDK 1.9 build pulses 0x1ff (no PTLA), and a part can name its own
+  master soft-reset value.
+- It loads a microkernel built for one core,
+  powervr_sgx/sgx544mp1_ukernel.bin (a part's own firmware name).
+- The TV's warm boot leaves the GPU held in reset, where bank 0 and
+  the core banks abort the bus: identification (sgx544_bringup=0)
+  releases it, reads the banks and holds it again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drm/powervr_sgx/pvrsgx_core.c   |   8 +-
+ drm/powervr_sgx/pvrsgx_core.h   |  24 ++++
+ drm/powervr_sgx/pvrsgx_device.c |  21 +++-
+ drm/powervr_sgx/pvrsgx_device.h |  10 ++
+ drm/powervr_sgx/pvrsgx_dump.c   |   4 +-
+ drm/powervr_sgx/pvrsgx_fw.c     |   4 +
+ drm/powervr_sgx/pvrsgx_hw.h     |   1 +
+ drm/powervr_sgx/pvrsgx_of.c     | 191 ++++++++++++++++++++++++++++++++
+ 8 files changed, 255 insertions(+), 8 deletions(-)
+
+diff --git a/drm/powervr_sgx/pvrsgx_core.c b/drm/powervr_sgx/pvrsgx_core.c
+index 1a63fb2b..0c06e79d 100644
+--- a/drm/powervr_sgx/pvrsgx_core.c
++++ b/drm/powervr_sgx/pvrsgx_core.c
+@@ -317,11 +317,11 @@ static const struct pvrsgx_core_regs sgx544_regs = {
+ };
+ 
+ /*
+- * The SGX544MP2's window: the three master writes that switch the cores'
+- * clocks on, then the master soft-reset pulse.
++ * The SGX544MP's window: the master writes that switch the cores' clocks on
++ * (after MASTER_CORE, which takes the core count: 1 on the A31's two cores),
++ * then the master soft-reset pulse.
+  */
+ static const struct pvrsgx_core_init_reg sgx544mp_clocks_on[] = {
+-	{ SGX544_CR_MASTER_CORE, SGX544_CR_MASTER_CORE_CLOCKS_ON_VAL },
+ 	{ SGX544_CR_MASTER_CLKGATECTL_4020, SGX544_CR_MASTER_CLKGATECTL_4020_ON_VAL },
+ 	{ SGX544_CR_MASTER_CLKGATECTL_4004, SGX544_CR_MASTER_CLKGATECTL_4004_ON_VAL },
+ };
+@@ -333,6 +333,8 @@ static const struct pvrsgx_core_mp sgx544mp = {
+ 	.max_cores = SGX544MP_MAX_CORES,
+ 	.master_core_id = SGX544_CR_MASTER_CORE_ID,
+ 	.master_core_id_cores = SGX544_CR_MASTER_CORE_ID_CORES_MASK,
++	.master_core = SGX544_CR_MASTER_CORE,
++	.master_core_enable = SGX544_CR_MASTER_CORE_ENABLE_MASK,
+ 	.clocks_on = sgx544mp_clocks_on,
+ 	.num_clocks_on = ARRAY_SIZE(sgx544mp_clocks_on),
+ 	.master_soft_reset = SGX544_CR_MASTER_SOFT_RESET,
+diff --git a/drm/powervr_sgx/pvrsgx_core.h b/drm/powervr_sgx/pvrsgx_core.h
+index 7967cb61..f388ccc8 100644
+--- a/drm/powervr_sgx/pvrsgx_core.h
++++ b/drm/powervr_sgx/pvrsgx_core.h
+@@ -157,6 +157,22 @@ struct pvrsgx_part {
+ 	u32 clock_hz;
+ 	/** @flags: PVRSGX_PART_*. */
+ 	u32 flags;
++	/**
++	 * @fw_name: The microkernel file this part loads in place of its core
++	 * entry's (a build for its own core count), or NULL.
++	 */
++	const char *fw_name;
++	/**
++	 * @master_soft_reset_all: An MP part's master soft-reset pulse, where its
++	 * own driver resets other units than the family's; 0 takes the family's.
++	 */
++	u32 master_soft_reset_all;
++	/**
++	 * @core_id: The CORE_ID this part reads, where it differs from its
++	 * family's only in the core count it reports (an SGX544MP1's
++	 * 0x01191101 against the A31 MP2's 0x01191201); 0 for none.
++	 */
++	u32 core_id;
+ };
+ 
+ /* Registers whose values move while the GPU works (pvrsgx_core_regs.dpm_progress). */
+@@ -240,6 +256,14 @@ struct pvrsgx_core_mp {
+ 	u32 master_core_id;
+ 	/** @master_core_id_cores: Its number-of-cores field. */
+ 	u32 master_core_id_cores;
++	/**
++	 * @master_core: The master's enabled-cores register (its low field is
++	 * the cores to run, less one), written with the cores
++	 * @master_core_id reports before @clocks_on; 0 when there is none.
++	 */
++	u32 master_core;
++	/** @master_core_enable: That field. */
++	u32 master_core_enable;
+ 	/**
+ 	 * @clocks_on: Master writes, in order, that switch the cores' clocks
+ 	 * on; until they are done, reading bank 0 or a core bank hangs the bus.
+diff --git a/drm/powervr_sgx/pvrsgx_device.c b/drm/powervr_sgx/pvrsgx_device.c
+index 7ab36d6b..e7f09fb0 100644
+--- a/drm/powervr_sgx/pvrsgx_device.c
++++ b/drm/powervr_sgx/pvrsgx_device.c
+@@ -489,6 +489,9 @@ static void mp_clocks_on(struct pvrsgx_device *sdev)
+ {
+ 	const struct pvrsgx_core_mp *mp = sdev->family->mp;
+ 
++	if (mp->master_core)
++		sgx_wr(sdev, mp->master_core,
++		       field_prep(mp->master_core_enable, sdev->num_cores - 1));
+ 	for (unsigned int i = 0; i < mp->num_clocks_on; i++)
+ 		sgx_wr(sdev, mp->clocks_on[i].reg, mp->clocks_on[i].val);
+ }
+@@ -518,9 +521,11 @@ static void mp_reset(struct pvrsgx_device *sdev)
+ 	const struct pvrsgx_core_mp *mp = sdev->family->mp;
+ 	const struct pvrsgx_core_regs *cr = sdev->cr;
+ 	u32 edm = pvrsgx_dirlist_edm(sdev);
++	u32 all = sdev->part && sdev->part->master_soft_reset_all ?
++		  sdev->part->master_soft_reset_all : mp->master_soft_reset_all;
+ 
+ 	mp_clocks_on(sdev);
+-	sgx_wr(sdev, mp->master_soft_reset, mp->master_soft_reset_all);
++	sgx_wr(sdev, mp->master_soft_reset, all);
+ 	mp_reset_sleep(sdev);
+ 	sgx_wr(sdev, mp->master_bif_ctrl, 0);
+ 	sgx_wr(sdev, mp->master_soft_reset, 0);
+@@ -833,15 +838,19 @@ static int identify(struct pvrsgx_device *sdev)
+ 	}
+ 	sdev->cr = sdev->family->regs;
+ 
+-	/* An MP part: the cores' clocks first, and how many cores the master has. */
++	/*
++	 * An MP part: how many cores the master has (its bank answers before the
++	 * cores' clocks are on), then the clocks, which MASTER_CORE takes the
++	 * count with.
++	 */
+ 	sdev->num_cores = 1;
+ 	if (sdev->family->mp) {
+ 		const struct pvrsgx_core_mp *mp = sdev->family->mp;
+ 
+-		mp_clocks_on(sdev);
+ 		sdev->num_cores = clamp(field_get(mp->master_core_id_cores,
+ 						  sgx_rd(sdev, mp->master_core_id)),
+ 					1u, mp->max_cores);
++		mp_clocks_on(sdev);
+ 	}
+ 
+ 	/* Safe on a core in any state (an MP part's once its clocks are on). */
+@@ -871,7 +880,11 @@ static int identify(struct pvrsgx_device *sdev)
+ 			 sdev->family->name);
+ 	}
+ 
+-	sdev->core = pvrsgx_core_lookup(sdev->family, sdev->core_id, sdev->core_rev);
++	sdev->core = pvrsgx_core_lookup(sdev->family,
++					sdev->part && sdev->part->core_id &&
++					sdev->core_id == sdev->part->core_id ?
++					sdev->family->core_id : sdev->core_id,
++					sdev->core_rev);
+ 	if (!sdev->core) {
+ 		drm_err(&sdev->base,
+ 			"%s core id 0x%08x revision 0x%08x is not one this driver knows; not touching it. Please report these two values.\n",
+diff --git a/drm/powervr_sgx/pvrsgx_device.h b/drm/powervr_sgx/pvrsgx_device.h
+index 52b52fda..0a727b2a 100644
+--- a/drm/powervr_sgx/pvrsgx_device.h
++++ b/drm/powervr_sgx/pvrsgx_device.h
+@@ -224,6 +224,16 @@ struct pvrsgx_device {
+ 		u32 dramcom_bad;
+ 		/** @soc.on: Clocks enabled and the reset deasserted. */
+ 		bool on;
++		/**
++		 * @soc.power_on: A part's own power-up instead of the clocks and
++		 * reset above (the MT5398's: the GPU out of its master reset), or
++		 * NULL.
++		 */
++		int (*power_on)(struct pvrsgx_device *sdev);
++		/** @soc.power_off: Its power-off (the MT5398: held in reset), or NULL. */
++		void (*power_off)(struct pvrsgx_device *sdev);
++		/** @soc.ckgen: The MT5398's CKGEN words for the GPU, or NULL. */
++		void __iomem *ckgen;
+ 	} soc;
+ 
+ 	/** @part: This board's part: its window's place and its power. */
+diff --git a/drm/powervr_sgx/pvrsgx_dump.c b/drm/powervr_sgx/pvrsgx_dump.c
+index 2d01b22e..67442d46 100644
+--- a/drm/powervr_sgx/pvrsgx_dump.c
++++ b/drm/powervr_sgx/pvrsgx_dump.c
+@@ -142,8 +142,10 @@ static void dump_mp_regs(struct seq_buf *sb, struct pvrsgx_device *sdev)
+ 			seq_buf_printf(sb, "\n");
+ 		}
+ 	}
++	/* the banks this part has: a one-core part's window ends after core 0's */
+ 	for (int i = 0; i < pvrsgx_probe_dump_n; i++)
+-		if (pvrsgx_probe_dump[i] < mp->window && !(pvrsgx_probe_dump[i] & 3))
++		if (pvrsgx_probe_dump[i] < min_t(u32, mp->window, pvrsgx_core_bank(sdev, sdev->num_cores)) &&
++		    !(pvrsgx_probe_dump[i] & 3))
+ 			seq_buf_printf(sb, "PROBE_DUMP           0x%05x 0x%08x\n",
+ 				       pvrsgx_probe_dump[i],
+ 				       sgx_rd(sdev, pvrsgx_probe_dump[i]));
+diff --git a/drm/powervr_sgx/pvrsgx_fw.c b/drm/powervr_sgx/pvrsgx_fw.c
+index a2d0c81d..b3606e18 100644
+--- a/drm/powervr_sgx/pvrsgx_fw.c
++++ b/drm/powervr_sgx/pvrsgx_fw.c
+@@ -895,6 +895,10 @@ static int fw_request(struct pvrsgx_device *sdev, const struct firmware **fw)
+ 		sdev->fw.name = pvrsgx_sgx544_fw_name;
+ 		return request_firmware(fw, pvrsgx_sgx544_fw_name, sdev->base.dev);
+ 	}
++	if (sdev->part && sdev->part->fw_name) {
++		sdev->fw.name = sdev->part->fw_name;
++		return request_firmware(fw, sdev->part->fw_name, sdev->base.dev);
++	}
+ 	sdev->fw.name = c->fw_name;
+ 	err = firmware_request_nowarn(fw, c->fw_name, sdev->base.dev);
+ 	if (!err || !c->fw_legacy)
+diff --git a/drm/powervr_sgx/pvrsgx_hw.h b/drm/powervr_sgx/pvrsgx_hw.h
+index 2b6b9001..eeb385f1 100644
+--- a/drm/powervr_sgx/pvrsgx_hw.h
++++ b/drm/powervr_sgx/pvrsgx_hw.h
+@@ -143,6 +143,7 @@
+ #define   SGX544_CR_BIF_CTRL_INVAL_ALL		BIT(3)
+ /* Bits 0-1: enabled cores - 1. Reads 0x3 after power-up. */
+ #define SGX544_CR_MASTER_CORE			0x4000
++#define   SGX544_CR_MASTER_CORE_ENABLE_MASK	GENMASK(1, 0)
+ #define SGX544_CR_MASTER_CORE_ID		0x4010
+ #define   SGX544_CR_MASTER_CORE_ID_CORES_MASK	GENMASK(11, 8)
+ #define SGX544_CR_MASTER_CORE_REVISION		0x4014
+diff --git a/drm/powervr_sgx/pvrsgx_of.c b/drm/powervr_sgx/pvrsgx_of.c
+index bc2e9693..3217b5a7 100644
+--- a/drm/powervr_sgx/pvrsgx_of.c
++++ b/drm/powervr_sgx/pvrsgx_of.c
+@@ -25,6 +25,7 @@
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -112,6 +113,13 @@ int pvrsgx_of_power_on(struct pvrsgx_device *sdev)
+ 	struct pvrsgx_soc_power *p = &sdev->soc;
+ 	int err;
+ 
++	if (p->power_on) {
++		if (p->on)
++			return 0;
++		err = p->power_on(sdev);
++		p->on = !err;
++		return err;
++	}
+ 	if (!p->rst || p->on)
+ 		return 0;
+ 	fsleep(p->settle_us);
+@@ -139,6 +147,11 @@ void pvrsgx_of_power_off(struct pvrsgx_device *sdev)
+ 
+ 	if (!p->on)
+ 		return;
++	if (p->power_off) {
++		p->power_off(sdev);
++		p->on = false;
++		return;
++	}
+ 	clk_bulk_disable_unprepare(p->num_clks, p->clks);
+ 	reset_control_assert(p->rst);
+ 	p->on = false;
+@@ -475,6 +488,183 @@ static int pvrsgx_of_probe_ti(struct platform_device *pdev,
+ 	return err;
+ }
+ 
++/*
++ * The MediaTek MT5398 (LG NetCast 4 and 4.5 TVs): an SGX544MP with one core,
++ * revision 1.1.5 like the A31's two, at 324 MHz. Facts: docs/sgx544.md in
++ * the ncplus project.
++ *
++ * - The window is the master's bank and core 0's (0xc000): nothing answers
++ *   past it, so the part maps and touches only the banks its master reports.
++ * - Nothing provides its clocks, resets or power: the boot loader sets the GPU
++ *   clock, and LG's own driver only writes two CKGEN words (meaning unknown).
++ * - The TV's warm boot from LG's system leaves the GPU held in its master soft
++ *   reset, so that LG's microkernel stops writing to memory. While it is held
++ *   a read of bank 0 or a core bank aborts the bus; only the master bank
++ *   answers. "Power on" is therefore LG's reset release, and "power off" (at
++ *   unload and shutdown) holding the reset again, once the cores are idle, so
++ *   that nothing the microkernel left behind runs on.
++ * - LG's DDK 1.9 build pulses the cores, IPF, DPM, VDM, SLC and BIF (no PTLA
++ *   in its feature set), not the A31 DDK's set.
++ */
++#define MT5398_SGX_CLOCK_HZ			324000000
++#define MT5398_CKGEN_GPU0			0x0	/* CKGEN + 0x3d4 */
++#define   MT5398_CKGEN_GPU0_VAL			9
++#define MT5398_CKGEN_GPU1			0x4	/* CKGEN + 0x3d8 */
++#define   MT5398_CKGEN_GPU1_VAL			1
++#define MT5398_CKGEN_SIZE			8
++#define MT5398_MASTER_SOFT_RESET_ALL		0x000001ff
++#define MT5398_RESET_SETTLE_US			5
++/* How long the cores may take to go idle before the reset is held (nckexec's). */
++#define MT5398_IDLE_TIMEOUT_US			50000
++
++static const struct pvrsgx_part mt5398_part = {
++	.name = "MediaTek MT5398",
++	.core = PVRSGX_CORE_SGX544,
++	.clock_hz = MT5398_SGX_CLOCK_HZ,
++	.fw_name = "powervr_sgx/sgx544mp1_ukernel.bin",
++	.master_soft_reset_all = MT5398_MASTER_SOFT_RESET_ALL,
++	.core_id = 0x01191101,			/* SGX544, one core */
++};
++
++static void mt5398_settle(void __iomem *regs)
++{
++	readl(regs + SGX544_CR_MASTER_SOFT_RESET);
++	udelay(MT5398_RESET_SETTLE_US);
++}
++
++/* LG's SGXReset master steps, whatever state the GPU is in, ending out of reset. */
++static void mt5398_release(void __iomem *regs, void __iomem *ckgen)
++{
++	writel(MT5398_CKGEN_GPU0_VAL, ckgen + MT5398_CKGEN_GPU0);
++	writel(MT5398_CKGEN_GPU1_VAL, ckgen + MT5398_CKGEN_GPU1);
++	writel(MT5398_MASTER_SOFT_RESET_ALL, regs + SGX544_CR_MASTER_SOFT_RESET);
++	mt5398_settle(regs);
++	writel(0, regs + SGX544_CR_MASTER_BIF_CTRL);
++	writel(SGX544_CR_MASTER_SLC_CTRL_INIT, regs + SGX544_CR_MASTER_SLC_CTRL);
++	writel(SGX544_CR_MASTER_SLC_CTRL_BYPASS_INIT, regs + SGX544_CR_MASTER_SLC_CTRL_BYPASS);
++	mt5398_settle(regs);
++	writel(0, regs + SGX544_CR_MASTER_SOFT_RESET);
++	mt5398_settle(regs);
++}
++
++/* Held in reset once core 0's clocks are all gated (idle), or the wait is over. */
++static void mt5398_hold(struct device *dev, void __iomem *regs)
++{
++	u32 st;
++
++	if (readl_poll_timeout(regs + SGX544MP_CORE_BANK(0) + SGX_CR_CLKGATESTATUS, st, !st,
++			       100, MT5398_IDLE_TIMEOUT_US))
++		dev_warn(dev, "GPU still busy (CLKGATESTATUS 0x%08x); holding it in reset anyway\n",
++			 st);
++	writel(MT5398_MASTER_SOFT_RESET_ALL, regs + SGX544_CR_MASTER_SOFT_RESET);
++	mt5398_settle(regs);
++}
++
++static int mt5398_power_on(struct pvrsgx_device *sdev)
++{
++	mt5398_release(sdev->regs, sdev->soc.ckgen);
++	return 0;
++}
++
++static void mt5398_power_off(struct pvrsgx_device *sdev)
++{
++	mt5398_hold(sdev->base.dev, sdev->regs);
++}
++
++static int pvrsgx_of_probe_mt5398(struct platform_device *pdev,
++				  const struct pvrsgx_of_soc *soc)
++{
++	struct device *dev = &pdev->dev;
++	struct pvrsgx_device *sdev;
++	struct resource *res, *cres;
++	void __iomem *regs, *ckgen;
++	u32 id, rev, reset, cores;
++	int err, irq;
++
++	regs = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
++	if (IS_ERR(regs))
++		return PTR_ERR(regs);
++	/* Not requested: other drivers map CKGEN whole (mt5398-vplane). */
++	cres = platform_get_resource_byname(pdev, IORESOURCE_MEM, "ckgen");
++	if (!cres || resource_size(cres) < MT5398_CKGEN_SIZE)
++		return dev_err_probe(dev, -ENODEV, "no CKGEN words in the GPU node\n");
++	ckgen = devm_ioremap(dev, cres->start, MT5398_CKGEN_SIZE);
++	if (!ckgen)
++		return -ENOMEM;
++
++	/* The master bank answers in any state. */
++	id = readl(regs + SGX544_CR_MASTER_CORE_ID);
++	rev = readl(regs + SGX544_CR_MASTER_CORE_REVISION);
++	reset = readl(regs + SGX544_CR_MASTER_SOFT_RESET);
++	cores = FIELD_GET(SGX544_CR_MASTER_CORE_ID_CORES_MASK, id);
++	dev_info(dev, "SGX master core id 0x%08x revision 0x%08x (%u core%s), master reset 0x%08x\n",
++		 id, rev, cores, cores == 1 ? "" : "s", reset);
++	if (!cores || cores > SGX544MP_MAX_CORES ||
++	    resource_size(res) < SGX544MP_CORE_BANK(cores))
++		return dev_err_probe(dev, -ENODEV, "%u cores don't fit the %pR window\n",
++				     cores, res);
++
++	if (sgx544_bringup == SGX544_BRINGUP_REFUSE) {
++		u32 cid, crev;
++
++		mt5398_release(regs, ckgen);
++		writel(cores - 1, regs + SGX544_CR_MASTER_CORE);
++		writel(SGX544_CR_MASTER_CLKGATECTL_4020_ON_VAL, regs + SGX544_CR_MASTER_CLKGATECTL_4020);
++		writel(SGX544_CR_MASTER_CLKGATECTL_4004_ON_VAL, regs + SGX544_CR_MASTER_CLKGATECTL_4004);
++		id = readl(regs + SGX544_CR_CORE_ID);
++		rev = readl(regs + SGX544_CR_CORE_REVISION);
++		dev_info(dev, "SGX core id 0x%08x revision 0x%08x, master core 0x%08x\n",
++			 id, rev, readl(regs + SGX544_CR_MASTER_CORE));
++		for (u32 i = 0; i < cores; i++) {
++			cid = readl(regs + SGX544MP_CORE_BANK(i) + SGX544_CR_CORE_ID);
++			crev = readl(regs + SGX544MP_CORE_BANK(i) + SGX544_CR_CORE_REVISION);
++			dev_info(dev, "SGX core %u id 0x%08x revision 0x%08x\n", i, cid, crev);
++		}
++		mt5398_hold(dev, regs);
++		dev_info(dev, "sgx544_bringup=0: SGX%u identified and held in reset; not touching it further\n",
++			 soc->core);
++		return -ENODEV;
++	}
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (err)
++		return err;
++	dma_set_max_seg_size(dev, UINT_MAX);
++
++	sdev = sgx544_bringup == SGX544_BRINGUP_HW_ONLY ? pvrsgx_alloc_hw_only(dev) :
++							pvrsgx_alloc(dev);
++	if (IS_ERR(sdev))
++		return PTR_ERR(sdev);
++	sdev->family = pvrsgx_core_family_get(soc->core);
++	sdev->part = &mt5398_part;
++	sdev->irq = irq;
++	sdev->regs = regs;
++	sdev->soc.ckgen = ckgen;
++	sdev->soc.power_on = mt5398_power_on;
++	sdev->soc.power_off = mt5398_power_off;
++	platform_set_drvdata(pdev, sdev);
++
++	err = pvrsgx_of_power_on(sdev);
++	if (err)
++		return err;
++	dev_info(dev, "SGX%u %s, %u MHz (the boot loader's)\n", soc->core,
++		 sgx544_bringup == SGX544_BRINGUP_HW_ONLY ? "bring-up, no microkernel" :
++							    "with the microkernel",
++		 MT5398_SGX_CLOCK_HZ / PVRSGX_HZ_PER_MHZ);
++	err = pvrsgx_probe_common(sdev);
++	if (err)
++		pvrsgx_of_power_off(sdev);
++	return err;
++}
++
++static const struct pvrsgx_of_soc pvrsgx_of_mt5398 = {
++	.core = PVRSGX_CORE_SGX544,
++	.probe = pvrsgx_of_probe_mt5398,
++};
++
+ #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_EMU)
+ /*
+  * An emulated SGX544 (tools/sgxemu, QEMU's sgxemu device on the ARM virt
+@@ -583,6 +773,7 @@ static const struct pvrsgx_of_soc pvrsgx_of_sun6i_a31 = {
+ 
+ static const struct of_device_id pvrsgx_of_ids[] = {
+ 	{ .compatible = "allwinner,sun6i-a31-gpu", .data = &pvrsgx_of_sun6i_a31 },
++	{ .compatible = "mediatek,mt5398-sgx", .data = &pvrsgx_of_mt5398 },
+ 	{ .compatible = "img,powervr-sgx530", .data = &pvrsgx_of_ti_sgx530 },
+ #if IS_ENABLED(CONFIG_DRM_POWERVR_SGX_EMU)
+ 	{ .compatible = "img,powervr-sgx544-emu", .data = &pvrsgx_of_emu_sgx544 },
+-- 
+2.47.3
+
