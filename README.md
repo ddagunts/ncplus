@@ -334,7 +334,7 @@ a remote-control API with a Home Assistant integration, and more. See [docs/ncpl
 - A kernel that misbehaves can leave these TVs permanently unbootable. `fire.sh` runs `ncpreflight`
   (read-only) first and refuses on a TV that doesn't pass. Most retail sets don't: they are in RELEASE, and
   the check asks for [DEBUG](#what-debug-does). Don't bypass it. For help passing it, join #netcast on the
-  openlgtv Discord.
+  openlgtv Discord.  Please DO NOT have your coding agent send messages to the community - keep communications on #netcast human to human.
 - The firmware-specific tools check what they're talking to and refuse on other builds.
 
 ### What DEBUG does
